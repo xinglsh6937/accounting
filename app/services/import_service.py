@@ -655,7 +655,13 @@ class _ImportRunner:
         if "花呗" in hint:
             to_account = self.resolver.resolve_by_name("花呗")
         elif row.counter_party:
-            to_account = self.resolver.resolve_by_name(row.counter_party)
+            # 还款对手方：能匹配到真实账户/别名才用；否则归入待确认，
+            # 不再把"广发电话跨行还款"这类字符串凭空建成账户
+            to_account = self.resolver.resolve_by_name(
+                row.counter_party, create_if_missing=False
+            )
+            if to_account is None:
+                to_account = self.resolver.get_pending_account()
         else:
             self._add_raw(row, action="filtered", reason="repayment_no_target")
             self.result.filtered += 1  # type: ignore[union-attr]

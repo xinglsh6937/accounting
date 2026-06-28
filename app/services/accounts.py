@@ -123,10 +123,16 @@ class AccountResolver:
         self._by_key[PENDING_ACCOUNT_NAME] = acc
         return acc
 
-    def resolve_by_name(self, name: str) -> Account:
-        """按名字直接解析一个账户（用于还款目标账户等场景）。"""
+    def resolve_by_name(
+        self, name: str, *, create_if_missing: bool = True
+    ) -> Account | None:
+        """按名字直接解析一个账户（用于还款目标账户等场景）。
+
+        create_if_missing=False 时，匹配不到返回 None（调用方决定归入待确认还是其他），
+        避免把"广发电话跨行还款"这类对手方字符串当成真实账户凭空创建。
+        """
         acc = self._by_key.get(name)
-        if acc is None:
+        if acc is None and create_if_missing:
             acc = self._create(name)
         return acc
 
