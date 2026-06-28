@@ -89,6 +89,16 @@ const lastResult = ref<ImportResult | null>(null)
 const batches = ref<Batch[]>([])
 const previewTab = ref('create')
 
+// 截止日过滤：只导入该日期区间内的交易（按截止日分段导入策略）
+const dateFrom = ref<string | null>(null)
+const dateTo = ref<string | null>(null)
+const uploadData = computed(() => {
+  const d: Record<string, string> = {}
+  if (dateFrom.value) d.date_from = dateFrom.value
+  if (dateTo.value) d.date_to = dateTo.value
+  return d
+})
+
 // 下拉数据（编辑类目/账户用）
 const accounts = ref<Account[]>([])
 const categories = ref<Category[]>([])
@@ -231,6 +241,7 @@ function skipReason(row: PreviewRow) {
     repayment_no_target: '还款无目标',
     repayment_same_account: '还款账户相同',
     matched: '已匹配原交易',
+    date_out_of_range: '超出日期范围',
   }
   return map[row.reason ?? ''] || row.reason || '—'
 }
@@ -328,10 +339,32 @@ async function revert(batch: Batch) {
     <!-- ── 上传区（仅在没有预览时显示） ── -->
     <template v-if="!preview">
       <el-card shadow="never">
+        <div class="date-filter">
+          <span class="date-filter-label">仅导入日期区间（可选）</span>
+          <el-date-picker
+            v-model="dateFrom"
+            type="date"
+            value-format="YYYY-MM-DD"
+            placeholder="起（含）"
+            size="small"
+            style="width: 150px"
+          />
+          <span class="date-sep">~</span>
+          <el-date-picker
+            v-model="dateTo"
+            type="date"
+            value-format="YYYY-MM-DD"
+            placeholder="止（含）"
+            size="small"
+            style="width: 150px"
+          />
+          <span class="date-hint">区间外的行会标记为「超出日期范围」跳过</span>
+        </div>
         <el-upload
           drag
           action="/api/imports/preview"
           name="file"
+          :data="uploadData"
           :show-file-list="false"
           :before-upload="beforeUpload"
           :on-success="onUploadSuccess"
@@ -697,6 +730,25 @@ async function revert(batch: Batch) {
 .page {
   max-width: 1100px;
   margin: 0 auto;
+}
+.date-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.date-filter-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+}
+.date-sep { color: var(--fg-muted); }
+.date-hint {
+  font-size: 12px;
+  color: var(--fg-muted);
 }
 .upload-icon {
   font-size: 48px;

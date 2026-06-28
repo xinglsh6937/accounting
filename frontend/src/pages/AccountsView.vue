@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
 
 interface Account {
@@ -109,6 +109,25 @@ async function clearReconcile(row: Account) {
     await load()
   } catch (e: any) {
     ElMessage.error('清除失败')
+  }
+}
+
+async function reconcileToStatement(row: Account) {
+  if (row.statement_balance === null) return
+  try {
+    await ElMessageBox.confirm(
+      `将创建一笔余额调整，使「${row.name}」的系统余额对齐到账单期末 ¥${fmt(row.statement_balance)}（差额 ¥${fmt(row.reconcile_diff)}）。该调整可在流水中查看/删除。`,
+      '按账单余额对平',
+      { type: 'warning', confirmButtonText: '对平', cancelButtonText: '取消' },
+    )
+    await api.post(`/api/accounts/${row.id}/adjust`, {
+      target_balance: num(row.statement_balance),
+      note: `按账单余额对平 @ ${row.statement_balance_date}`,
+    })
+    ElMessage.success('已按账单余额对平')
+    await load()
+  } catch (e: any) {
+    if (e !== 'cancel') ElMessage.error(e?.response?.data?.detail || '对平失败')
   }
 }
 
@@ -233,6 +252,13 @@ onMounted(load)
               <el-button type="primary" link size="small" @click="startEdit(row)">
                 {{ row.statement_balance !== null ? '更新对账' : '录入对账' }}
               </el-button>
+              <el-button
+                v-if="diffStatus(row) === 'mismatch'"
+                type="warning"
+                link
+                size="small"
+                @click="reconcileToStatement(row)"
+              >对平</el-button>
               <el-button
                 v-if="row.statement_balance !== null"
                 type="danger"

@@ -7,6 +7,15 @@ import api from './api'
 const route = useRoute()
 const active = computed(() => route.path)
 
+const navItems = [
+  { path: '/overview', label: '总览' },
+  { path: '/transactions', label: '流水' },
+  { path: '/accounts', label: '账户' },
+  { path: '/stats', label: '统计' },
+  { path: '/import', label: '导入' },
+  { path: '/config', label: '配置' },
+]
+
 // ─── 记一笔 快速录入 ──────────────────────────────────────────────────────────
 const quickVisible = ref(false)
 const quickAccounts = ref<{ id: number; name: string }[]>([])
@@ -98,33 +107,38 @@ async function saveQuick() {
 </script>
 
 <template>
-  <el-container class="app">
-    <el-header class="app-header">
-      <div class="brand">个人记账系统</div>
-      <el-menu :default-active="active" mode="horizontal" router :ellipsis="false">
-        <el-menu-item index="/overview">总览</el-menu-item>
-        <el-menu-item index="/transactions">流水</el-menu-item>
-        <el-menu-item index="/stats">统计</el-menu-item>
-        <el-menu-item index="/import">导入</el-menu-item>
-        <el-menu-item index="/config">配置</el-menu-item>
-      </el-menu>
-    </el-header>
-    <el-main>
-      <router-view />
-    </el-main>
-  </el-container>
+  <div class="app-shell">
+    <!-- 左侧边栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">¥</span>
+        <span class="brand-name">记账</span>
+      </div>
 
-  <!-- 记一笔 浮动按钮 -->
-  <el-button
-    class="fab"
-    type="primary"
-    circle
-    size="large"
-    title="记一笔"
-    @click="openQuick"
-  >
-    <span style="font-size: 22px; line-height: 1">＋</span>
-  </el-button>
+      <el-button class="quick-add" type="primary" @click="openQuick">
+        ＋ 记一笔
+      </el-button>
+
+      <nav class="nav">
+        <router-link
+          v-for="item in navItems"
+          :key="item.path"
+          :to="item.path"
+          class="nav-item"
+          :class="{ active: active === item.path }"
+        >
+          {{ item.label }}
+        </router-link>
+      </nav>
+
+      <div class="sidebar-foot">本地账本 · 完全离线</div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <main class="content">
+      <router-view />
+    </main>
+  </div>
 
   <!-- 记一笔 对话框 -->
   <el-dialog v-model="quickVisible" title="记一笔" width="400px">
@@ -193,36 +207,98 @@ async function saveQuick() {
   </el-dialog>
 </template>
 
-<style>
-body {
-  margin: 0;
-}
-.app-header {
+<style scoped>
+.app-shell {
   display: flex;
-  align-items: center;
-  gap: 24px;
-  border-bottom: 1px solid var(--el-border-color);
+  min-height: 100vh;
+}
+
+/* ── 侧边栏 ── */
+.sidebar {
+  width: 232px;
+  flex-shrink: 0;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
 }
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+}
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: #171717;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 16px;
+}
+.brand-name {
   font-weight: 600;
-  font-size: 18px;
-  white-space: nowrap;
+  font-size: 16px;
+  letter-spacing: -0.01em;
 }
-.app-header .el-menu {
-  border-bottom: none;
+.quick-add {
+  width: 100%;
+  font-weight: 500;
+}
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: block;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 500;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.nav-item:hover {
+  background: var(--bg-muted);
+  color: var(--fg);
+}
+.nav-item.active {
+  background: var(--bg-muted);
+  color: var(--fg);
+}
+.sidebar-foot {
+  margin-top: auto;
+  font-size: 12px;
+  color: var(--fg-muted);
+  padding: 8px;
+}
+
+/* ── 主内容 ── */
+.content {
   flex: 1;
+  min-width: 0;
+  padding: 32px 40px;
+  max-width: 1180px;
 }
-.el-main {
-  background: #f5f7fa;
-  min-height: calc(100vh - 60px);
-}
-.fab {
-  position: fixed;
-  right: 32px;
-  bottom: 40px;
-  width: 52px !important;
-  height: 52px !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
-  z-index: 100;
+@media (max-width: 720px) {
+  .app-shell { flex-direction: column; }
+  .sidebar {
+    width: 100%; height: auto; position: relative;
+    flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px;
+  }
+  .nav { flex-direction: row; flex-wrap: wrap; }
+  .quick-add { width: auto; }
+  .sidebar-foot { display: none; }
+  .content { padding: 20px; }
 }
 </style>
