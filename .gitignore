@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+*.pyc
+.env
+data/*.db
+data/*.sqlite
+data/backups/
+.DS_Store
+node_modules/
+frontend/dist/
+
+# 本地真实账单数据：仅本地保留，绝不提交（含个人财务隐私）
+samples/
+随手记账单.xlsx
+*.xlsx

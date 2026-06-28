@@ -1,0 +1,602 @@
+<script setup lang="ts">
+import { ref, onMounted, computed } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import api from '../api'
+
+interface Txn {
+  id: number
+  type: string
+  occurred_at: string
+  amount: string
+  net_amount: string
+  refunded_amount: string
+  status: string
+  category_id: number | null
+  category_name: string | null
+  project_id: number | null
+  project_name: string | null
+  account_id: number | null
+  from_account_id: number | null
+  to_account_id: number | null
+  account_name: string | null
+  from_account_name: string | null
+  to_account_name: string | null
+  counter_party: string | null
+  product_desc: string | null
+  note: string | null
+}
+
+interface Category {
+  id: number
+  name: string
+  parent_id: number | null
+  applies_to: string
+}
+
+interface Account {
+  id: number
+  name: string
+}
+
+interface Project {
+  id: number
+  name: string
+  status: string
+}
+
+// ─── State ────────────────────────────────────────────────────────────────────
+const txns = ref<Txn[]>([])
+const total = ref(0)
+const loading = ref(false)
+const categories = ref<Category[]>([])
+const accounts = ref<Account[]>([])
+const projects = ref<Project[]>([])
+
+const filters = ref<{
+  account_id: number | undefined
+  category_id: number | undefined
+  type: string | undefined
+  project_id: number | undefined
+  keyword: string
+  dates: [string, string] | null
+}>({ account_id: undefined, category_id: undefined, type: undefined, project_id: undefined, keyword: '', dates: null })
+
+const page = ref(1)
+const pageSize = 50
+
+// ─── Batch selection ──────────────────────────────────────────────────────────
+const selectedIds = ref<number[]>([])
+const batchCatId = ref<number | null>(null)
+
+function onSelectionChange(rows: Txn[]) {
+  selectedIds.value = rows.map((r) => r.id)
+}
+
+async function applyBatchCategory() {
+  if (!selectedIds.value.length) {
+    ElMessage.warning('请先勾选流水')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将 ${selectedIds.value.length} 笔流水的类目批量修改？`,
+      '批量修改类目',
+      { confirmButtonText: '确定', cancelButtonText: '取消' },
+    )
+    const { data } = await api.post('/api/transactions/batch-category', {
+      ids: selectedIds.value,
+      category_id: batchCatId.value || null,
+    })
+    ElMessage.success(`已更新 ${data.updated} 笔`)
+    selectedIds.value = []
+    batchCatId.value = null
+    await loadTxns()
+  } catch {
+    // cancelled
+  }
+}
+
+// ─── Edit dialog ──────────────────────────────────────────────────────────────
+const editVisible = ref(false)
+const editRow = ref<Txn | null>(null)
+const editForm = ref({
+  occurred_at: '',
+  amount: 0,
+  type: '',
+  account_id: null as number | null,
+  from_account_id: null as number | null,
+  to_account_id: null as number | null,
+  category_id: null as number | null,
+  project_id: null as number | null,
+  counter_party: '',
+  product_desc: '',
+  note: '',
+})
+
+function openEdit(row: Txn) {
+  editRow.value = row
+  editForm.value = {
+    occurred_at: row.occurred_at.slice(0, 16),
+    amount: parseFloat(String(row.amount ?? '0')),
+    type: row.type,
+    account_id: row.account_id,
+    from_account_id: row.from_account_id,
+    to_account_id: row.to_account_id,
+    category_id: row.category_id,
+    project_id: row.project_id,
+    counter_party: row.counter_party ?? '',
+    product_desc: row.product_desc ?? '',
+    note: row.note ?? '',
+  }
+  editVisible.value = true
+}
+
+async function saveEdit() {
+  if (!editRow.value) return
+  try {
+    await api.put(`/api/transactions/${editRow.value.id}`, {
+      occurred_at: editForm.value.occurred_at + ':00',
+      amount: editForm.value.amount,
+      account_id: editForm.value.account_id || null,
+      from_account_id: editForm.value.from_account_id || null,
+      to_account_id: editForm.value.to_account_id || null,
+      category_id: editForm.value.category_id || null,
+      project_id: editForm.value.project_id || null,
+      counter_party: editForm.value.counter_party || null,
+      product_desc: editForm.value.product_desc || null,
+      note: editForm.value.note || null,
+    })
+    ElMessage.success('已保存')
+    editVisible.value = false
+    await loadTxns()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '保存失败')
+  }
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+const num = (s: string | number) => parseFloat(String(s ?? '0'))
+const fmt = (s: string | number) =>
+  num(s).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+const typeLabel: Record<string, string> = {
+  expense: '支出',
+  income: '收入',
+  transfer: '转账',
+  adjustment: '调整',
+}
+const typeTag: Record<string, string> = {
+  expense: 'danger',
+  income: 'success',
+  transfer: 'info',
+  adjustment: 'warning',
+}
+
+// 类目下拉：扁平 "一级 / 二级"
+const categoryOptions = computed(() => {
+  const byId = new Map(categories.value.map((c) => [c.id, c]))
+  return [...categories.value]
+    .sort((a, b) => (a.parent_id ?? a.id) - (b.parent_id ?? b.id))
+    .map((c) => {
+      const parent = c.parent_id ? byId.get(c.parent_id) : null
+      return { id: c.id, label: parent ? `${parent.name} / ${c.name}` : c.name, applies_to: c.applies_to }
+    })
+})
+
+const editCatOptions = computed(() => {
+  if (!editForm.value.type || editForm.value.type === 'transfer') return []
+  return categoryOptions.value.filter(
+    (c) => c.applies_to === editForm.value.type || c.applies_to === 'both',
+  )
+})
+
+function accountText(row: Txn): string {
+  if (row.type === 'transfer') {
+    return `${row.from_account_name ?? '?'} → ${row.to_account_name ?? '?'}`
+  }
+  return row.account_name ?? '-'
+}
+
+// ─── Loaders ─────────────────────────────────────────────────────────────────
+async function loadMeta() {
+  const [cats, accs, projs] = await Promise.all([
+    api.get('/api/categories'),
+    api.get('/api/accounts'),
+    api.get('/api/projects'),
+  ])
+  categories.value = cats.data
+  accounts.value = accs.data
+  projects.value = projs.data
+}
+
+async function loadTxns() {
+  loading.value = true
+  try {
+    const params: Record<string, unknown> = {
+      limit: pageSize,
+      offset: (page.value - 1) * pageSize,
+    }
+    if (filters.value.account_id) params.account_id = filters.value.account_id
+    if (filters.value.category_id) params.category_id = filters.value.category_id
+    if (filters.value.type) params.type = filters.value.type
+    if (filters.value.project_id) params.project_id = filters.value.project_id
+    if (filters.value.keyword) params.keyword = filters.value.keyword
+    if (filters.value.dates) {
+      params.start_date = filters.value.dates[0]
+      params.end_date = filters.value.dates[1]
+    }
+    const { data } = await api.get('/api/transactions', { params })
+    txns.value = data.items
+    total.value = data.total
+  } catch {
+    ElMessage.error('加载流水失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function search() {
+  page.value = 1
+  loadTxns()
+}
+
+function onPageChange(p: number) {
+  page.value = p
+  loadTxns()
+}
+
+// ─── Inline note ─────────────────────────────────────────────────────────────
+const editingNoteId = ref<number | null>(null)
+
+async function saveNote(row: Txn) {
+  editingNoteId.value = null
+  try {
+    await api.put(`/api/transactions/${row.id}`, { note: row.note || null })
+  } catch {
+    ElMessage.error('保存备注失败')
+  }
+}
+
+// ─── Category inline change ───────────────────────────────────────────────────
+async function changeCategory(row: Txn) {
+  try {
+    await api.put(`/api/transactions/${row.id}`, { category_id: row.category_id })
+    ElMessage.success('类目已更新')
+  } catch {
+    ElMessage.error('更新失败')
+  }
+}
+
+// ─── AI categorize ────────────────────────────────────────────────────────────
+async function runAi() {
+  loading.value = true
+  try {
+    const { data } = await api.post('/api/transactions/ai-categorize')
+    if (!data.available) {
+      ElMessage.warning(data.message || 'AI 不可用')
+    } else {
+      ElMessage.success(`AI 归类完成：处理 ${data.processed} 笔，更新 ${data.updated} 笔`)
+      await loadTxns()
+    }
+  } catch {
+    ElMessage.error('AI 归类失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+// ─── 规则重新归类 ────────────────────────────────────────────────────────────
+async function runReapplyRules() {
+  loading.value = true
+  try {
+    const { data } = await api.post('/api/category-rules/reapply-unclassified')
+    ElMessage.success(`已扫描 ${data.scanned} 笔未分类，更新 ${data.updated} 笔`)
+    await loadTxns()
+  } catch {
+    ElMessage.error('规则归类失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(async () => {
+  await loadMeta()
+  await loadTxns()
+})
+</script>
+
+<template>
+  <div class="page">
+    <h2>交易流水</h2>
+
+    <el-card shadow="never" class="filter-bar">
+      <el-form inline>
+        <el-form-item label="账户">
+          <el-select v-model="filters.account_id" clearable placeholder="全部" style="width: 160px">
+            <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="类型">
+          <el-select v-model="filters.type" clearable placeholder="全部" style="width: 100px">
+            <el-option label="支出" value="expense" />
+            <el-option label="收入" value="income" />
+            <el-option label="转账" value="transfer" />
+            <el-option label="调整" value="adjustment" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="类目">
+          <el-select v-model="filters.category_id" clearable placeholder="全部" filterable style="width: 160px">
+            <el-option v-for="opt in categoryOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="项目">
+          <el-select v-model="filters.project_id" clearable placeholder="全部" style="width: 130px">
+            <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="日期">
+          <el-date-picker
+            v-model="filters.dates"
+            type="daterange"
+            value-format="YYYY-MM-DD"
+            start-placeholder="开始"
+            end-placeholder="结束"
+            style="width: 240px"
+          />
+        </el-form-item>
+        <el-form-item label="关键词">
+          <el-input v-model="filters.keyword" placeholder="商户 / 商品" clearable style="width: 140px" />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" @click="search">查询</el-button>
+          <el-button @click="runReapplyRules">按规则归类未分类</el-button>
+          <el-button @click="runAi">AI 归类未分类</el-button>
+        </el-form-item>
+      </el-form>
+    </el-card>
+
+    <!-- Batch actions bar -->
+    <div v-if="selectedIds.length" class="batch-bar">
+      <span class="batch-info">已选 {{ selectedIds.length }} 笔</span>
+      <el-select
+        v-model="batchCatId"
+        clearable
+        filterable
+        placeholder="批量设置类目（留空=清除）"
+        style="width: 220px"
+      >
+        <el-option v-for="opt in categoryOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
+      </el-select>
+      <el-button type="primary" size="small" @click="applyBatchCategory">应用</el-button>
+    </div>
+
+    <el-card shadow="never">
+      <el-table
+        :data="txns"
+        v-loading="loading"
+        stripe
+        size="small"
+        @selection-change="onSelectionChange"
+        @row-dblclick="openEdit"
+      >
+        <el-table-column type="selection" width="42" />
+        <el-table-column label="时间" width="132">
+          <template #default="{ row }">{{ row.occurred_at.replace('T', ' ').slice(0, 16) }}</template>
+        </el-table-column>
+        <el-table-column label="类型" width="72">
+          <template #default="{ row }">
+            <el-tag :type="typeTag[row.type]" size="small" disable-transitions>
+              {{ typeLabel[row.type] }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="商户" min-width="140">
+          <template #default="{ row }">{{ row.counter_party || '-' }}</template>
+        </el-table-column>
+        <el-table-column label="商品说明" min-width="180">
+          <template #default="{ row }">
+            <span class="desc">{{ row.product_desc || '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="备注" min-width="140">
+          <template #default="{ row }">
+            <el-input
+              v-if="editingNoteId === row.id"
+              v-model="row.note"
+              size="small"
+              placeholder="添加备注…"
+              clearable
+              autofocus
+              @blur="saveNote(row)"
+              @keyup.enter="saveNote(row)"
+              @keyup.esc="editingNoteId = null"
+            />
+            <span
+              v-else
+              class="note-cell"
+              :class="{ 'note-empty': !row.note }"
+              @click="editingNoteId = row.id"
+            >{{ row.note || '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="类目" width="190">
+          <template #default="{ row }">
+            <el-select
+              v-if="row.type === 'expense' || row.type === 'income'"
+              v-model="row.category_id"
+              size="small"
+              filterable
+              placeholder="未分类"
+              @change="changeCategory(row)"
+            >
+              <el-option
+                v-for="opt in categoryOptions"
+                :key="opt.id"
+                :label="opt.label"
+                :value="opt.id"
+              />
+            </el-select>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="项目" width="100">
+          <template #default="{ row }">
+            <span v-if="row.project_name" class="proj-tag">{{ row.project_name }}</span>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="账户" min-width="160">
+          <template #default="{ row }">{{ accountText(row) }}</template>
+        </el-table-column>
+        <el-table-column label="金额" width="130" align="right">
+          <template #default="{ row }">
+            <span :class="row.type">
+              {{ row.type === 'expense' ? '-' : row.type === 'income' ? '+' : '' }}¥{{ fmt(row.net_amount) }}
+            </span>
+            <el-tag
+              v-if="row.status === 'partial_refunded' || row.status === 'fully_refunded'"
+              size="small"
+              type="info"
+            >退</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="60">
+          <template #default="{ row }">
+            <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="pager">
+        <el-pagination
+          layout="total, prev, pager, next"
+          :total="total"
+          :page-size="pageSize"
+          :current-page="page"
+          @current-change="onPageChange"
+        />
+      </div>
+    </el-card>
+
+    <!-- Full edit dialog -->
+    <el-dialog v-model="editVisible" title="编辑流水" width="480px">
+      <el-form :model="editForm" label-width="80px" size="small">
+        <el-form-item label="时间">
+          <el-input v-model="editForm.occurred_at" type="datetime-local" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="金额">
+          <el-input-number
+            v-model="editForm.amount"
+            :precision="2"
+            :min="0"
+            style="width: 100%"
+            controls-position="right"
+          />
+        </el-form-item>
+        <!-- expense / income -->
+        <template v-if="editForm.type === 'expense' || editForm.type === 'income'">
+          <el-form-item label="账户">
+            <el-select v-model="editForm.account_id" style="width: 100%">
+              <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="类目">
+            <el-select v-model="editForm.category_id" clearable filterable style="width: 100%">
+              <el-option v-for="opt in editCatOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <!-- transfer -->
+        <template v-else-if="editForm.type === 'transfer'">
+          <el-form-item label="转出账户">
+            <el-select v-model="editForm.from_account_id" style="width: 100%">
+              <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="转入账户">
+            <el-select v-model="editForm.to_account_id" style="width: 100%">
+              <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <el-form-item label="项目">
+          <el-select v-model="editForm.project_id" clearable style="width: 100%">
+            <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="商户">
+          <el-input v-model="editForm.counter_party" />
+        </el-form-item>
+        <el-form-item label="商品说明">
+          <el-input v-model="editForm.product_desc" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="editForm.note" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editVisible = false">取消</el-button>
+        <el-button type="primary" @click="saveEdit">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.page {
+  max-width: 1400px;
+  margin: 0 auto;
+}
+.filter-bar {
+  margin-bottom: 12px;
+}
+.filter-bar .el-form-item {
+  margin-bottom: 0;
+}
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--el-color-primary-light-9);
+  border: 1px solid var(--el-color-primary-light-7);
+  border-radius: 4px;
+  margin-bottom: 10px;
+}
+.batch-info {
+  font-size: 13px;
+  color: var(--el-color-primary);
+  white-space: nowrap;
+}
+.expense { color: var(--el-color-danger); }
+.income  { color: var(--el-color-success); }
+.transfer, .adjustment { color: var(--el-text-color-secondary); }
+.muted { color: var(--el-text-color-placeholder); }
+.desc {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+.proj-tag {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 6px;
+  background: var(--el-color-warning-light-8);
+  color: var(--el-color-warning-dark-2);
+  border-radius: 10px;
+}
+.pager {
+  margin-top: 12px;
+  display: flex;
+  justify-content: flex-end;
+}
+.note-cell {
+  cursor: text;
+  display: block;
+  min-height: 20px;
+  border-radius: 3px;
+  padding: 0 2px;
+  line-height: 20px;
+}
+.note-cell:hover { background: var(--el-fill-color-light); }
+.note-empty { color: var(--el-text-color-placeholder); }
+</style>

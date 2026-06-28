@@ -1,0 +1,1006 @@
+"""导入服务：编排一次账单导入的完整流程。
+
+流程（详见 docs/product-design.md §8）：
+  解析 -> 去重 -> 退款合并 -> 代付 transfer -> 自动归类
+  -> 写 raw_imports + transactions + import_batches
+
+支持两步式导入：preview_file() 在 savepoint 内模拟，confirm_import() 正式提交。
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Account, Category, ImportBatch, RawImport, Transaction
+from app.parsers import ParsedRow, ParseResult, detect_channel, get_parser
+from app.services.accounts import AccountResolver
+from app.services.categorizer import Categorizer
+from app.services.refund_matching import (
+    extract_original_order_id,
+    find_original_transaction,
+)
+
+# raw_imports 中"产生了实际效果"的 action（用于去重判断）
+_EFFECTIVE_ACTIONS = ("created", "merged_as_refund", "unmatched_refund")
+
+
+def _amount_key(amount: Decimal) -> str:
+    """规范化金额为 2 位小数字符串，用作指纹 key。
+
+    避免 Decimal('100') vs Decimal('100.00') 在 str() 后不等的问题。
+    """
+    return f"{Decimal(amount):.2f}"
+
+# 预览缓存：session_id -> {file_bytes, original_name, cached_at}
+_preview_cache: dict[str, dict] = {}
+
+
+@dataclass
+class ImportResult:
+    """一次导入的结果摘要。"""
+
+    batch_id: int
+    channel: str
+    source_file_name: str
+    period_start: str | None
+    period_end: str | None
+    raw_rows: int = 0
+    created: int = 0
+    deduplicated: int = 0
+    filtered: int = 0
+    refund_merged: int = 0
+    unmatched_refund: int = 0
+    created_accounts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PreviewRow:
+    """预览页展示一行已解析行的处理意图。"""
+
+    row_index: int
+    action: str          # create | deduplicated | filtered | refund_merged | unmatched_refund
+    reason: str | None
+    tx_type: str | None  # expense | income | transfer
+    occurred_at: str     # ISO date
+    amount: str
+    counter_party: str | None
+    product_desc: str | None
+    # expense / income
+    account_id: int | None
+    account_name: str | None
+    # transfer
+    from_account_id: int | None
+    from_account_name: str | None
+    to_account_id: int | None
+    to_account_name: str | None
+    # 分类
+    category_id: int | None
+    category_name: str | None
+    note: str | None
+    discounts: str | None
+
+
+@dataclass
+class PreviewResult:
+    """preview_file() 的返回值。"""
+
+    session_id: str
+    channel: str
+    source_file_name: str
+    period_start: str | None
+    period_end: str | None
+    raw_rows: int
+    will_create: int
+    will_deduplicate: int
+    will_filter: int
+    will_refund_merge: int
+    will_unmatched_refund: int
+    new_accounts: list[str]
+    rows: list[PreviewRow]
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def import_file(
+    session: Session, file_path: Path, original_name: str
+) -> ImportResult:
+    """导入一个账单文件。自行 commit。"""
+    channel = detect_channel(file_path, original_name)
+    parse_result = get_parser(channel).parse(file_path)
+    runner = _ImportRunner(session, channel, original_name, parse_result)
+    result = runner.run()
+    session.commit()
+    return result
+
+
+def preview_file(
+    session: Session, file_bytes: bytes, original_name: str
+) -> PreviewResult:
+    """解析文件并在 savepoint 内模拟导入，收集预览数据后回滚。
+    file_bytes 缓存至 _preview_cache 供 confirm_import 使用。
+    """
+    suffix = Path(original_name).suffix or ".dat"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = Path(tmp.name)
+
+    try:
+        channel = detect_channel(tmp_path, original_name)
+        parse_result = get_parser(channel).parse(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    # 预先加载类目名称（seed 数据，不受 rollback 影响）
+    cat_names: dict[int, str] = {
+        c.id: c.name for c in session.scalars(select(Category)).all()
+    }
+
+    # 在 savepoint 内模拟运行
+    sp = session.begin_nested()
+    try:
+        runner = _ImportRunner(
+            session, channel, original_name, parse_result, collect_preview=True
+        )
+        runner.run()
+        # rollback 前抓取账户名（含本次新建的）
+        acc_names: dict[int, str] = {
+            a.id: a.name for a in session.scalars(select(Account)).all()
+        }
+    finally:
+        sp.rollback()
+        session.expire_all()
+
+    # 将 name 字段回填到 PreviewRow
+    preview_rows: list[PreviewRow] = []
+    for pr_dict in runner._preview_rows:
+        pr = PreviewRow(**pr_dict)
+        if pr.account_id:
+            pr.account_name = acc_names.get(pr.account_id)
+        if pr.from_account_id:
+            pr.from_account_name = acc_names.get(pr.from_account_id)
+        if pr.to_account_id:
+            pr.to_account_name = acc_names.get(pr.to_account_id)
+        if pr.category_id:
+            pr.category_name = cat_names.get(pr.category_id)
+        preview_rows.append(pr)
+
+    # 缓存 file_bytes 供 confirm 使用
+    session_id = str(uuid4())
+    _preview_cache[session_id] = {
+        "file_bytes": file_bytes,
+        "original_name": original_name,
+        "cached_at": datetime.now(),
+    }
+
+    pd = parse_result
+    return PreviewResult(
+        session_id=session_id,
+        channel=channel,
+        source_file_name=original_name,
+        period_start=pd.period_start.isoformat() if pd.period_start else None,
+        period_end=pd.period_end.isoformat() if pd.period_end else None,
+        raw_rows=len(pd.rows),
+        will_create=sum(1 for r in preview_rows if r.action == "create"),
+        will_deduplicate=sum(1 for r in preview_rows if r.action == "deduplicated"),
+        will_filter=sum(1 for r in preview_rows if r.action == "filtered"),
+        will_refund_merge=sum(1 for r in preview_rows if r.action == "refund_merged"),
+        will_unmatched_refund=sum(
+            1 for r in preview_rows if r.action == "unmatched_refund"
+        ),
+        new_accounts=[a.name for a in runner.resolver.created_accounts],
+        rows=preview_rows,
+    )
+
+
+def confirm_import(
+    session: Session,
+    session_id: str,
+    overrides: list[dict],
+) -> ImportResult:
+    """从预览缓存中取文件，正式执行导入，并应用用户对类目/账户的修改。
+
+    overrides 格式：
+      {
+        "row_index": int,
+        "category_id"?: int | null,
+        "account_id"?: int,
+        "learn_key"?: str,   # 把 learn_key 加入 account_id 账户的 match_keys
+      }
+
+    learn_key：当用户在预览页把某行的账户从自动识别结果改成别的账户时，
+    前端传入原始的对手方字符串，后端把它追加到新账户的 match_keys，
+    下次导入遇到同样字符串就能直接匹配，不再重复建账户。
+    """
+    cached = _preview_cache.pop(session_id, None)
+    if cached is None:
+        raise ValueError(f"预览会话 {session_id} 不存在或已过期，请重新上传文件")
+
+    file_bytes: bytes = cached["file_bytes"]
+    original_name: str = cached["original_name"]
+
+    suffix = Path(original_name).suffix or ".dat"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = Path(tmp.name)
+
+    try:
+        result = import_file(session, tmp_path, original_name)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    if overrides:
+        override_map: dict[int, dict] = {o["row_index"]: o for o in overrides}
+        raws = session.scalars(
+            select(RawImport).where(
+                RawImport.import_batch_id == result.batch_id,
+                RawImport.import_action == "created",
+            )
+        ).all()
+        changed = False
+        for ri in raws:
+            ov = override_map.get(ri.row_index)
+            if ov is None or ri.linked_transaction_id is None:
+                continue
+            txn = session.get(Transaction, ri.linked_transaction_id)
+            if txn is None:
+                continue
+            if "category_id" in ov:
+                txn.category_id = ov["category_id"]
+            if "account_id" in ov and txn.type in ("expense", "income"):
+                txn.account_id = ov["account_id"]
+            # 转账：支持覆盖 from/to 账户
+            if "from_account_id" in ov and txn.type == "transfer":
+                txn.from_account_id = ov["from_account_id"]
+            if "to_account_id" in ov and txn.type == "transfer":
+                txn.to_account_id = ov["to_account_id"]
+            # 自动学习：把 learn_key 追加到目标账户的 match_keys
+            learn_key = ov.get("learn_key")
+            target_account_id = ov.get("account_id")
+            if learn_key and target_account_id:
+                _add_match_key(session, target_account_id, learn_key)
+            changed = True
+        if changed:
+            session.commit()
+
+    return result
+
+
+def _add_match_key(session: Session, account_id: int, key: str) -> None:
+    """把 key 追加到账户的 match_keys（幂等）。"""
+    acc = session.get(Account, account_id)
+    if acc is None:
+        return
+    try:
+        keys: list[str] = json.loads(acc.match_keys or "[]")
+    except (json.JSONDecodeError, TypeError):
+        keys = []
+    if key not in keys and key != acc.name:
+        keys.append(key)
+        acc.match_keys = json.dumps(keys, ensure_ascii=False)
+
+
+def revert_batch(session: Session, batch_id: int) -> dict:
+    """回滚整批导入。自行 commit。"""
+    batch = session.get(ImportBatch, batch_id)
+    if batch is None:
+        raise ValueError(f"导入批次 {batch_id} 不存在")
+    if batch.status == "reverted":
+        raise ValueError(f"导入批次 {batch_id} 已回滚过")
+
+    raws = list(
+        session.scalars(
+            select(RawImport).where(RawImport.import_batch_id == batch_id)
+        ).all()
+    )
+
+    # 1. 撤销退款合并
+    for ri in raws:
+        if (
+            ri.import_action == "merged_as_refund"
+            and ri.linked_transaction_id is not None
+        ):
+            original = session.get(Transaction, ri.linked_transaction_id)
+            if original is None:
+                continue
+            restored = original.refunded_amount - Decimal(ri.amount or 0)
+            original.refunded_amount = max(Decimal("0"), restored)
+            if original.refunded_amount <= Decimal("0"):
+                original.status = "normal"
+            elif original.refunded_amount >= original.amount:
+                original.status = "fully_refunded"
+            else:
+                original.status = "partial_refunded"
+
+    # 2. 删除本批新建的交易
+    deleted = 0
+    for ri in raws:
+        if (
+            ri.import_action in ("created", "unmatched_refund")
+            and ri.linked_transaction_id is not None
+        ):
+            txn = session.get(Transaction, ri.linked_transaction_id)
+            if txn is not None:
+                session.delete(txn)
+                deleted += 1
+
+    batch.status = "reverted"
+    batch.reverted_at = datetime.now()
+    session.commit()
+    return {"batch_id": batch_id, "deleted_transactions": deleted}
+
+
+# ---------------------------------------------------------------------------
+# Internal runner
+# ---------------------------------------------------------------------------
+
+
+class _ImportRunner:
+    """单次导入的执行器，持有该次导入的全部状态。"""
+
+    def __init__(
+        self,
+        session: Session,
+        channel: str,
+        file_name: str,
+        parse_result: ParseResult,
+        collect_preview: bool = False,
+    ) -> None:
+        self.session = session
+        self.channel = channel
+        self.file_name = file_name
+        self.parse_result = parse_result
+        self.collect_preview = collect_preview
+
+        self.resolver = AccountResolver(session, channel)
+        self.categorizer = Categorizer(session)
+
+        # 预览行（仅 collect_preview=True 时填充）
+        self._preview_rows: list[dict] = []
+
+        # 去重：已入库的 source_order_id -> linked_transaction_id
+        self._existing: dict[str, int | None] = {}
+        for ri in session.scalars(
+            select(RawImport).where(
+                RawImport.source_channel == channel,
+                RawImport.import_action.in_(_EFFECTIVE_ACTIONS),
+            )
+        ).all():
+            if ri.source_order_id:
+                self._existing[ri.source_order_id] = ri.linked_transaction_id
+
+        # 跨渠道账户指纹去重：(account_id, date, direction, amount) → [txn_ids]
+        # 同一真实交易无论从哪份账单进来，最终落到的账户、日期、金额、方向都是确定的，
+        # 因此用账户作锚点能可靠去重（信用卡走支付宝消费 / 还款回收等场景均覆盖）。
+        # pop(0) 保证 N 笔新交易最多匹掉 N 笔历史，剩下的正常创建。
+        # 指纹只用已入库交易，不含本批次新建——避免同批两笔合法同金额误判。
+        self._account_index: dict[tuple[int, str, str, str], list[int]] = defaultdict(list)
+        self._transfer_exact_index: dict[tuple[int, int, str, str], list[int]] = defaultdict(list)
+        self._transfer_to_index: dict[tuple[int, str, str], list[int]] = defaultdict(list)
+        for txn in session.scalars(
+            select(Transaction).where(
+                Transaction.type.in_(("expense", "income", "transfer"))
+            )
+        ).all():
+            date_str = txn.occurred_at.date().isoformat()
+            amount_str = _amount_key(txn.amount)
+            if txn.type == "transfer":
+                # transfer 只注册收款侧——避免转出侧被同账户合法支出误判
+                if txn.to_account_id:
+                    self._account_index[(txn.to_account_id, date_str, "income", amount_str)].append(txn.id)
+                    self._transfer_to_index[(txn.to_account_id, date_str, amount_str)].append(txn.id)
+                if txn.from_account_id and txn.to_account_id:
+                    self._transfer_exact_index[
+                        (txn.from_account_id, txn.to_account_id, date_str, amount_str)
+                    ].append(txn.id)
+            elif txn.account_id:
+                self._account_index[(txn.account_id, date_str, txn.type, amount_str)].append(txn.id)
+
+        # 已加载的账户名缓存（用于 dedup reason 显示）
+        self._acc_name_cache: dict[int, str] = {
+            a.id: a.name for a in session.scalars(select(Account)).all()
+        }
+
+        self.batch: ImportBatch | None = None
+        self.result: ImportResult | None = None
+
+    # ── 主流程 ──────────────────────────────────────────────────────────────
+
+    def run(self) -> ImportResult:
+        pr = self.parse_result
+        self.batch = ImportBatch(
+            source_channel=self.channel,
+            source_file_name=self.file_name,
+            period_start=pr.period_start,
+            period_end=pr.period_end,
+            status="committed",
+        )
+        self.session.add(self.batch)
+        self.session.flush()
+
+        self.result = ImportResult(
+            batch_id=self.batch.id,
+            channel=self.channel,
+            source_file_name=self.file_name,
+            period_start=pr.period_start.isoformat() if pr.period_start else None,
+            period_end=pr.period_end.isoformat() if pr.period_end else None,
+            raw_rows=len(pr.rows),
+        )
+
+        for row in sorted(pr.rows, key=lambda r: r.occurred_at):
+            self._process_row(row)
+
+        self._finalize_batch()
+        self.result.created_accounts = [
+            a.name for a in self.resolver.created_accounts
+        ]
+        return self.result
+
+    def _finalize_batch(self) -> None:
+        assert self.batch is not None and self.result is not None
+        r = self.result
+        self.batch.raw_rows_count = r.raw_rows
+        self.batch.created_count = r.created
+        self.batch.deduplicated_count = r.deduplicated
+        self.batch.filtered_count = r.filtered
+        self.batch.refund_merged_count = r.refund_merged
+        self.batch.unmatched_refund_count = r.unmatched_refund
+
+    # ── 单行处理 ────────────────────────────────────────────────────────────
+
+    def _process_row(self, row: ParsedRow) -> None:
+        # 1. 同渠道去重（source_order_id 精确匹配，快通道）
+        if row.source_order_id and row.source_order_id in self._existing:
+            self._add_raw(
+                row,
+                action="deduplicated",
+                linked_id=self._existing[row.source_order_id],
+                reason="同渠道订单号重复",
+            )
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "deduplicated", reason="同渠道订单号重复")
+            return
+
+        # 跨渠道的账户指纹去重在各 handler 内部、解析账户之后进行
+        # （需要先知道 account_id 才能查指纹）
+
+        # 2. 交易关闭 -> 过滤
+        if row.source_status == "交易关闭":
+            self._add_raw(row, action="filtered", reason="transaction_closed")
+            self.result.filtered += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "filtered", reason="transaction_closed")
+            return
+
+        # 3. 亲友代付 -> transfer
+        if row.source_category == "亲友代付":
+            self._handle_proxy(row)
+            return
+
+        # 4. 退款
+        if row.source_status == "退款成功":
+            self._handle_refund(row)
+            return
+
+        # 5. 还款 -> transfer
+        if row.source_status == "还款成功" or row.source_category == "信用借还":
+            self._handle_repayment(row)
+            return
+
+        # 5b. 银证转账 -> 储蓄卡 ↔ 证券账户 transfer
+        if row.source_status == "银证转账(第三方存管)":
+            self._handle_securities_transfer(row)
+            return
+
+        # 5c. 付汇 / 外汇结算 -> 储蓄卡 ↔ 外汇账户 transfer
+        if row.source_status in ("付汇扣客户户口", "国际结算解付款项"):
+            self._handle_fx_transfer(row)
+            return
+
+        # 6. 不计收支 -> 过滤
+        if row.direction == "neutral":
+            self._add_raw(row, action="filtered", reason="neutral")
+            self.result.filtered += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "filtered", reason="neutral")
+            return
+
+        # 7. 正常收支
+        self._handle_normal(row)
+
+    def _handle_proxy(self, row: ParsedRow) -> None:
+        account, _ = self.resolver.resolve(row.payment_method)
+        proxy = self.resolver.get_proxy_account()
+        if row.source_status == "退款成功":
+            from_id, to_id = proxy.id, account.id
+            note = "亲友代付-退款"
+        else:
+            from_id, to_id = account.id, proxy.id
+            note = "亲友代付"
+
+        dedup = self._try_transfer_dedup(row, from_id, to_id)
+        if dedup is not None:
+            linked_id, reason = dedup
+            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason, tx_type="transfer",
+                    from_account_id=from_id, to_account_id=to_id, note=note,
+                )
+            return
+
+        txn = self._new_transaction(
+            row, type_="transfer",
+            from_account_id=from_id, to_account_id=to_id, note=note,
+        )
+        self._add_raw(row, action="created", linked_id=txn.id)
+        self.result.created += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(
+                row, "create", tx_type="transfer",
+                from_account_id=from_id, to_account_id=to_id, note=note,
+            )
+
+    def _handle_refund(self, row: ParsedRow) -> None:
+        original_id = extract_original_order_id(row.source_order_id)
+        original = find_original_transaction(self.session, self.channel, original_id)
+        if original is not None and original.type == "expense":
+            new_refunded = min(
+                original.amount, original.refunded_amount + row.amount
+            )
+            original.refunded_amount = new_refunded
+            original.status = (
+                "fully_refunded" if new_refunded >= original.amount
+                else "partial_refunded" if new_refunded > Decimal("0")
+                else "normal"
+            )
+            self._add_raw(row, action="merged_as_refund", linked_id=original.id)
+            self.result.refund_merged += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "refund_merged", reason="matched")
+            return
+
+        account, _ = self.resolver.resolve(row.payment_method)
+
+        # 未匹配退款也走账户指纹去重（之前可能已被其它渠道记为收入）
+        dedup = self._try_account_dedup(row, "income", account.id)
+        if dedup is not None:
+            linked_id, reason = dedup
+            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason,
+                    account_id=account.id, tx_type="income",
+                )
+            return
+
+        txn = self._new_transaction(
+            row, type_="income",
+            account_id=account.id,
+            category_id=self.categorizer.unmatched_refund_id,
+            note="未匹配退款",
+        )
+        self._add_raw(row, action="unmatched_refund", linked_id=txn.id,
+                      reason="no_matching_original")
+        self.result.unmatched_refund += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(
+                row, "unmatched_refund", tx_type="income",
+                account_id=account.id,
+                category_id=self.categorizer.unmatched_refund_id,
+                note="未匹配退款",
+            )
+
+    def _handle_repayment(self, row: ParsedRow) -> None:
+        hint = f"{row.counter_party or ''}{row.product_desc or ''}"
+        if "花呗" in hint:
+            to_account = self.resolver.resolve_by_name("花呗")
+        elif row.counter_party:
+            to_account = self.resolver.resolve_by_name(row.counter_party)
+        else:
+            self._add_raw(row, action="filtered", reason="repayment_no_target")
+            self.result.filtered += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "filtered", reason="repayment_no_target")
+            return
+
+        if not row.payment_method or not row.payment_method.strip():
+            dedup_unknown_source = self._try_repayment_dedup_unknown_source(
+                row, to_account.id
+            )
+            if dedup_unknown_source is not None:
+                linked_id, reason, from_account_id = dedup_unknown_source
+                self._add_raw(
+                    row, action="deduplicated", linked_id=linked_id, reason=reason
+                )
+                self.result.deduplicated += 1  # type: ignore[union-attr]
+                if self.collect_preview:
+                    self._push_preview(
+                        row, "deduplicated", reason=reason, tx_type="transfer",
+                        from_account_id=from_account_id,
+                        to_account_id=to_account.id,
+                        note="信用还款",
+                    )
+                return
+
+        from_account, _ = self.resolver.resolve(row.payment_method)
+        if from_account.id == to_account.id:
+            self._add_raw(row, action="filtered", reason="repayment_same_account")
+            self.result.filtered += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "filtered", reason="repayment_same_account")
+            return
+
+        dedup = self._try_transfer_dedup(
+            row, from_account.id, to_account.id, allow_to_side=True
+        )
+        if dedup is not None:
+            linked_id, reason = dedup
+            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason, tx_type="transfer",
+                    from_account_id=from_account.id, to_account_id=to_account.id,
+                    note="信用还款",
+                )
+            return
+
+        txn = self._new_transaction(
+            row, type_="transfer",
+            from_account_id=from_account.id,
+            to_account_id=to_account.id,
+            note="信用还款",
+        )
+        self._add_raw(row, action="created", linked_id=txn.id)
+        self.result.created += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(
+                row, "create", tx_type="transfer",
+                from_account_id=from_account.id,
+                to_account_id=to_account.id,
+                note="信用还款",
+            )
+
+    def _try_repayment_dedup_unknown_source(
+        self, row: ParsedRow, to_account_id: int
+    ) -> tuple[int, str, int | None] | None:
+        """来源账户未知的信用卡还款，先按收款侧/date/amount 去重。
+
+        信用卡 PDF 通常只写"跨行转账"，没有付款账户。若同日同金额还款
+        已由储蓄卡或随手记导入过，这里直接复用已有转账，避免预览阶段
+        为一条会被去重的记录创建"未知支付方式"。
+        """
+        date_str = row.occurred_at.date().isoformat()
+        amount_str = _amount_key(row.amount)
+        bucket = self._transfer_to_index.get((to_account_id, date_str, amount_str))
+        if not bucket:
+            return None
+
+        matched_id = bucket.pop(0)
+        existing = self.session.get(Transaction, matched_id)
+        if existing is None or existing.type != "transfer":
+            return None
+
+        to_name = self._acc_name_cache.get(to_account_id, f"#{to_account_id}")
+        reason = f"已存在同日同金额转入：{to_name} ¥{existing.amount}"
+        return matched_id, reason, existing.from_account_id
+
+    def _handle_securities_transfer(self, row: ParsedRow) -> None:
+        """银证转账：储蓄卡 ↔ 证券账户（第三方存管）。
+
+        direction=='expense' → 储蓄卡转出到证券账户
+        direction=='income'  → 证券账户转回储蓄卡
+        """
+        savings, _ = self.resolver.resolve(row.payment_method)
+        securities = self.resolver.resolve_by_name("证券账户")
+        from_acc = savings if row.direction == "expense" else securities
+        to_acc = securities if row.direction == "expense" else savings
+
+        if from_acc.id == to_acc.id:
+            # 两个账户名解析到同一个 → 直接记支出/收入
+            self._handle_normal(row)
+            return
+
+        dedup = self._try_transfer_dedup(row, from_acc.id, to_acc.id)
+        if dedup is not None:
+            linked_id, reason = dedup
+            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason, tx_type="transfer",
+                    from_account_id=from_acc.id, to_account_id=to_acc.id,
+                    note="银证转账",
+                )
+            return
+
+        txn = self._new_transaction(
+            row, type_="transfer",
+            from_account_id=from_acc.id,
+            to_account_id=to_acc.id,
+            note="银证转账",
+        )
+        self._add_raw(row, action="created", linked_id=txn.id)
+        self.result.created += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(
+                row, "create", tx_type="transfer",
+                from_account_id=from_acc.id,
+                to_account_id=to_acc.id,
+                note="银证转账",
+            )
+
+    def _handle_fx_transfer(self, row: ParsedRow) -> None:
+        """付汇扣客户户口 / 国际结算解付款项：储蓄卡 ↔ 外汇账户（内部轧账）。
+
+        付汇（expense）: 储蓄卡 → 外汇账户
+        结算（income）: 外汇账户 → 储蓄卡
+        """
+        savings, _ = self.resolver.resolve(row.payment_method)
+        fx_account = self.resolver.resolve_by_name("外汇账户")
+        from_acc = savings if row.direction == "expense" else fx_account
+        to_acc = fx_account if row.direction == "expense" else savings
+
+        dedup = self._try_transfer_dedup(row, from_acc.id, to_acc.id)
+        if dedup is not None:
+            linked_id, reason = dedup
+            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason, tx_type="transfer",
+                    from_account_id=from_acc.id, to_account_id=to_acc.id,
+                    note="外汇结算",
+                )
+            return
+
+        txn = self._new_transaction(
+            row, type_="transfer",
+            from_account_id=from_acc.id,
+            to_account_id=to_acc.id,
+            note="外汇结算",
+        )
+        self._add_raw(row, action="created", linked_id=txn.id)
+        self.result.created += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(
+                row, "create", tx_type="transfer",
+                from_account_id=from_acc.id,
+                to_account_id=to_acc.id,
+                note="外汇结算",
+            )
+
+    def _try_account_dedup(
+        self, row: ParsedRow, txn_type: str, account_id: int
+    ) -> tuple[int, str] | None:
+        """检查账户指纹是否存在已有交易。命中则 pop 并返回 (linked_id, 人类可读 reason)。
+
+        指纹只覆盖已入库交易，本批次新建不计入（避免同批两笔合法同金额误判）。
+        """
+        if txn_type not in ("expense", "income"):
+            return None
+        key = (
+            account_id,
+            row.occurred_at.date().isoformat(),
+            txn_type,
+            _amount_key(row.amount),
+        )
+        bucket = self._account_index.get(key)
+        if not bucket:
+            return None
+        matched_id = bucket.pop(0)
+        existing = self.session.get(Transaction, matched_id)
+        if existing is None:
+            return None
+        acc_name = self._acc_name_cache.get(account_id, f"#{account_id}")
+        # 区分匹的是普通交易还是某笔转账的收款侧
+        if existing.type == "transfer":
+            from_name = self._acc_name_cache.get(existing.from_account_id or 0, "?")
+            label = f"已记为转账：{from_name} → {acc_name} ¥{existing.amount}"
+        else:
+            src = existing.source_channel or "?"
+            label = f"与 {acc_name} {row.occurred_at.date().isoformat()} ¥{existing.amount} 重复（来源：{src}）"
+        return matched_id, label
+
+    def _try_transfer_dedup(
+        self,
+        row: ParsedRow,
+        from_account_id: int,
+        to_account_id: int,
+        *,
+        allow_to_side: bool = False,
+    ) -> tuple[int, str] | None:
+        """检查转账是否已入库。
+
+        优先按 from/to/date/amount 精确去重。信用卡还款等来源账户可能未知的
+        场景，可额外按收款账户/date/amount 匹配；若历史记录的付款账户是
+        "未知支付方式"，用本次解析出的付款账户补正。
+        """
+        date_str = row.occurred_at.date().isoformat()
+        amount_str = _amount_key(row.amount)
+        exact_key = (from_account_id, to_account_id, date_str, amount_str)
+        bucket = self._transfer_exact_index.get(exact_key)
+        matched_by_to_side = False
+        if not bucket and allow_to_side:
+            bucket = self._transfer_to_index.get((to_account_id, date_str, amount_str))
+            matched_by_to_side = bool(bucket)
+        if not bucket:
+            return None
+
+        matched_id = bucket.pop(0)
+        existing = self.session.get(Transaction, matched_id)
+        if existing is None or existing.type != "transfer":
+            return None
+
+        from_name = self._acc_name_cache.get(from_account_id, f"#{from_account_id}")
+        to_name = self._acc_name_cache.get(to_account_id, f"#{to_account_id}")
+
+        if matched_by_to_side and existing.from_account_id != from_account_id:
+            existing_from_name = self._acc_name_cache.get(existing.from_account_id or 0, "")
+            if existing_from_name == "未知支付方式":
+                existing.from_account_id = from_account_id
+                self._transfer_exact_index[exact_key].append(existing.id)
+                reason = f"已存在同日同金额还款，补正付款账户：{from_name} → {to_name}"
+            else:
+                reason = f"已存在同日同金额转入：{to_name} ¥{existing.amount}"
+        else:
+            reason = f"转账重复：{from_name} → {to_name} ¥{existing.amount}"
+        return matched_id, reason
+
+    def _handle_normal(self, row: ParsedRow) -> None:
+        account, discounts = self.resolver.resolve(row.payment_method)
+
+        # 跨渠道账户指纹去重
+        dedup = self._try_account_dedup(row, row.direction, account.id)
+        if dedup is not None:
+            linked_id, reason = dedup
+            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason,
+                    account_id=account.id, tx_type=row.direction,
+                )
+            return
+
+        category_id, _ = self.categorizer.categorize(
+            row.counter_party, row.product_desc
+        )
+        txn = self._new_transaction(
+            row, type_=row.direction,
+            account_id=account.id,
+            category_id=category_id,
+            discounts=discounts,
+        )
+        self._add_raw(row, action="created", linked_id=txn.id)
+        self.result.created += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(
+                row, "create", tx_type=row.direction,
+                account_id=account.id,
+                category_id=category_id,
+                discounts=discounts,
+            )
+
+    # ── 预览行收集 ──────────────────────────────────────────────────────────
+
+    def _push_preview(
+        self,
+        row: ParsedRow,
+        action: str,
+        *,
+        reason: str | None = None,
+        tx_type: str | None = None,
+        account_id: int | None = None,
+        from_account_id: int | None = None,
+        to_account_id: int | None = None,
+        category_id: int | None = None,
+        note: str | None = None,
+        discounts: str | None = None,
+    ) -> None:
+        self._preview_rows.append(
+            dict(
+                row_index=row.row_index,
+                action=action,
+                reason=reason,
+                tx_type=tx_type,
+                occurred_at=row.occurred_at.strftime("%Y-%m-%d"),
+                amount=str(row.amount),
+                counter_party=row.counter_party,
+                product_desc=row.product_desc,
+                account_id=account_id,
+                account_name=None,       # backfilled in preview_file()
+                from_account_id=from_account_id,
+                from_account_name=None,
+                to_account_id=to_account_id,
+                to_account_name=None,
+                category_id=category_id,
+                category_name=None,      # backfilled in preview_file()
+                note=note,
+                discounts=discounts,
+            )
+        )
+
+    # ── 工具 ────────────────────────────────────────────────────────────────
+
+    def _new_transaction(
+        self,
+        row: ParsedRow,
+        *,
+        type_: str,
+        account_id: int | None = None,
+        from_account_id: int | None = None,
+        to_account_id: int | None = None,
+        category_id: int | None = None,
+        discounts: str | None = None,
+        note: str | None = None,
+    ) -> Transaction:
+        assert self.batch is not None
+        txn = Transaction(
+            type=type_,
+            occurred_at=row.occurred_at,
+            amount=row.amount,
+            currency="CNY",
+            account_id=account_id,
+            from_account_id=from_account_id,
+            to_account_id=to_account_id,
+            category_id=category_id,
+            counter_party=row.counter_party,
+            product_desc=row.product_desc,
+            note=note,
+            discounts=discounts,
+            source_channel=self.channel,
+            source_order_id=row.source_order_id,
+            source_merchant_order_id=row.source_merchant_order_id,
+            import_batch_id=self.batch.id,
+        )
+        self.session.add(txn)
+        self.session.flush()
+        if row.source_order_id:
+            self._existing[row.source_order_id] = txn.id
+        return txn
+
+    def _add_raw(
+        self,
+        row: ParsedRow,
+        *,
+        action: str,
+        linked_id: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        assert self.batch is not None
+        pr = self.parse_result
+        self.session.add(
+            RawImport(
+                import_batch_id=self.batch.id,
+                source_channel=self.channel,
+                source_file_name=self.file_name,
+                source_period_start=pr.period_start,
+                source_period_end=pr.period_end,
+                row_index=row.row_index,
+                occurred_at=row.occurred_at,
+                amount=row.amount,
+                source_order_id=row.source_order_id,
+                source_merchant_order_id=row.source_merchant_order_id,
+                raw_data=json.dumps(row.raw, ensure_ascii=False),
+                import_action=action,
+                linked_transaction_id=linked_id,
+                reason=reason,
+            )
+        )
