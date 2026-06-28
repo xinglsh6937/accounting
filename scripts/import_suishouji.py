@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -90,7 +90,24 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--xlsx", default=Path(__file__).resolve().parents[1] / "随手记账单.xlsx")
     p.add_argument("--replace", action="store_true", help="删除已有随手记流水后完整重建")
     p.add_argument("--dry-run", action="store_true", help="只分析，不写库")
+    p.add_argument(
+        "--until",
+        default=None,
+        help="截止日 YYYY-MM-DD：此日(含)之后的流水默认丢弃，交给原始账单重建；"
+             "仅 --keep-after 指定的账户在此日之后仍保留随手记原样",
+    )
+    p.add_argument(
+        "--keep-after",
+        default="",
+        help="逗号分隔的账户名：这些账户因原始账单覆盖不到，在 --until 之后仍保留随手记流水",
+    )
     return p.parse_args()
+
+
+def _parse_cutoff(value: str | None) -> date | None:
+    if not value:
+        return None
+    return datetime.strptime(value.strip(), "%Y-%m-%d").date()
 
 
 def _load_wb(xlsx_path: Path) -> openpyxl.Workbook:
@@ -416,6 +433,8 @@ def import_transactions(
     acc_map: dict[str, int],
     proj_map: dict[str, int],
     dry_run: bool,
+    cutoff: date | None = None,
+    keep_after: set[str] | None = None,
 ) -> None:
     # 已有的 suishouji source_order_id，用于幂等去重
     existing_ids: set[str] = set(
@@ -426,9 +445,11 @@ def import_transactions(
             )
         )
     )
+    keep_after = keep_after or set()
 
     total_new = 0
     total_skip = 0
+    total_skip_cutoff = 0
 
     for sheet_name in BALANCE_SHEETS:
         if sheet_name not in wb.sheetnames:
@@ -459,6 +480,14 @@ def import_transactions(
                 continue
 
             occurred_at = _parse_datetime(row[1])
+
+            # 截止日切割：cutoff 之后的流水只保留"保留组"账户，其余交给原始账单
+            if cutoff is not None and occurred_at.date() > cutoff:
+                involved = {n for n in (acc1_name, acc2_name) if n}
+                if not (involved & keep_after):
+                    total_skip_cutoff += 1
+                    continue
+
             amount_abs = _parse_amount(amount_raw, absolute=True)
             amount_signed = _parse_amount(amount_raw, absolute=False)
             if amount_abs is None or amount_signed is None:
@@ -548,7 +577,10 @@ def import_transactions(
             session.flush()
         print(f"  {sheet_name}：新导入 {sheet_new} 笔")
 
-    print(f"  流水合计：新导入 {total_new} 笔，跳过（已存在）{total_skip} 笔")
+    msg = f"  流水合计：新导入 {total_new} 笔，跳过（已存在）{total_skip} 笔"
+    if cutoff is not None:
+        msg += f"，跳过（{cutoff} 后交给账单）{total_skip_cutoff} 笔"
+    print(msg)
 
 
 # ─── 主入口 ───────────────────────────────────────────────────────────────────
@@ -557,6 +589,10 @@ def main() -> None:
     args = _parse_args()
     xlsx_path = Path(args.xlsx)
     dry_run: bool = args.dry_run
+    cutoff = _parse_cutoff(args.until)
+    keep_after = {n.strip() for n in args.keep_after.split(",") if n.strip()}
+    if cutoff is not None:
+        print(f"截止日切割：≤{cutoff} 全量保留；>{cutoff} 仅保留账户 {sorted(keep_after) or '（无）'}")
 
     if not xlsx_path.exists():
         print(f"文件不存在: {xlsx_path}")
@@ -582,7 +618,10 @@ def main() -> None:
             cat_map = rebuild_categories(session, cat_data, dry_run=True)
             acc_map = upsert_accounts(session, acc_names, dry_run=True)
             proj_map = upsert_projects(session, proj_names, dry_run=True)
-            import_transactions(session, wb, cat_map, acc_map, proj_map, dry_run=True)
+            import_transactions(
+                session, wb, cat_map, acc_map, proj_map, dry_run=True,
+                cutoff=cutoff, keep_after=keep_after,
+            )
         return
 
     with next(get_session()) as session:
@@ -616,7 +655,10 @@ def main() -> None:
         proj_map = upsert_projects(session, proj_names, dry_run=False)
 
         print("[4/4] 导入流水…")
-        import_transactions(session, wb, cat_map, acc_map, proj_map, dry_run=False)
+        import_transactions(
+            session, wb, cat_map, acc_map, proj_map, dry_run=False,
+            cutoff=cutoff, keep_after=keep_after,
+        )
 
         session.commit()
 

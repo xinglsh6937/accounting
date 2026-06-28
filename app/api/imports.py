@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -29,16 +30,35 @@ from app.services.import_service import (
 router = APIRouter(prefix="/api/imports", tags=["imports"])
 
 
+def _parse_date_param(value: str | None) -> date | None:
+    if not value or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"日期格式应为 YYYY-MM-DD：{value!r}"
+        ) from exc
+
+
 @router.post("/preview", response_model=PreviewResultOut)
 async def upload_preview(
     file: UploadFile = File(...),
+    date_from: str | None = Form(None),
+    date_to: str | None = Form(None),
     session: Session = Depends(get_session),
 ) -> PreviewResultOut:
-    """上传账单文件，返回预览数据（不写库）。"""
+    """上传账单文件，返回预览数据（不写库）。
+
+    可选 date_from / date_to（YYYY-MM-DD）：只导入该日期闭区间内的交易，
+    超出的记为 filtered(date_out_of_range)。用于按截止日分段导入。
+    """
     original_name = file.filename or "未命名文件"
     content = await file.read()
+    df = _parse_date_param(date_from)
+    dt = _parse_date_param(date_to)
     try:
-        result = preview_file(session, content, original_name)
+        result = preview_file(session, content, original_name, date_from=df, date_to=dt)
     except ParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

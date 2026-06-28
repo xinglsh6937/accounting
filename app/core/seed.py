@@ -74,6 +74,7 @@ ACCOUNTS: list[tuple[str, str, str, int]] = [
     ("天天基金",    "asset",     "other",          221),
     ("你财富",      "asset",     "other",          222),
     # 系统虚拟账户
+    ("待确认账户",  "asset",    "pending",        998),
     ("代付（老婆）", "asset",    "proxy_payment",  999),
 ]
 

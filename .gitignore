@@ -13,5 +13,6 @@ frontend/dist/
 
 # 本地真实账单数据：仅本地保留，绝不提交（含个人财务隐私）
 samples/
+billing-sources/
 随手记账单.xlsx
 *.xlsx

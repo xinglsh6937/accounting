@@ -19,19 +19,26 @@ from app.models import Account
 
 _AUTO_CREATE_NOTE = "导入时自动创建，请在配置中完善"
 
+# 支付方式缺失时归入的占位账户（seed 中以 sub_type=pending 预置）。
+# 不再凭空创建"未知支付方式"垃圾账户——而是统一挂到这个明确的待确认账户，
+# 在预览页一眼可见、由用户指认真实账户。
+PENDING_ACCOUNT_NAME = "待确认账户"
+
 
 def split_payment_method(raw: str | None) -> tuple[str, str | None]:
     """拆分"支付方式"字符串为 (账户部分, 优惠部分)。
+
+    账户部分为空时返回 ""，由调用方归入「待确认账户」。
 
     >>> split_payment_method("农业银行信用卡(0933)&红包&碰一下立减")
     ('农业银行信用卡(0933)', '红包&碰一下立减')
     """
     if not raw or not raw.strip():
-        return "未知支付方式", None
+        return "", None
     parts = raw.split("&")
     account_part = parts[0].strip()
     discounts = "&".join(p.strip() for p in parts[1:]) if len(parts) > 1 else None
-    return account_part or "未知支付方式", discounts
+    return account_part, discounts
 
 
 def guess_account_kind(name: str, channel: str) -> tuple[str, str]:
@@ -80,12 +87,41 @@ class AccountResolver:
         return self._created
 
     def resolve(self, raw_payment_method: str | None) -> tuple[Account, str | None]:
-        """返回 (账户, 优惠字符串)。"""
+        """返回 (账户, 优惠字符串)。
+
+        支付方式缺失（账户部分为空）时不创建垃圾账户，统一归入「待确认账户」。
+        """
         account_part, discounts = split_payment_method(raw_payment_method)
+        if not account_part:
+            return self.get_pending_account(), discounts
         acc = self._by_key.get(account_part)
         if acc is None:
             acc = self._create(account_part)
         return acc, discounts
+
+    def get_pending_account(self) -> Account:
+        """取「待确认账户」——支付方式缺失的行归集于此，待用户指认。"""
+        acc = self._by_key.get(PENDING_ACCOUNT_NAME)
+        if acc is not None:
+            return acc
+        acc = self.session.scalars(
+            select(Account).where(Account.sub_type == "pending")
+        ).first()
+        if acc is None:  # 理论上 seed 已创建，兜底
+            acc = Account(
+                name=PENDING_ACCOUNT_NAME,
+                account_type="asset",
+                sub_type="pending",
+                currency="CNY",
+                opening_balance=0,
+                status="active",
+                match_keys="[]",
+                note="支付方式缺失，待人工指认真实账户",
+            )
+            self.session.add(acc)
+            self.session.flush()
+        self._by_key[PENDING_ACCOUNT_NAME] = acc
+        return acc
 
     def resolve_by_name(self, name: str) -> Account:
         """按名字直接解析一个账户（用于还款目标账户等场景）。"""

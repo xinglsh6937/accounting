@@ -13,7 +13,7 @@ import json
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Account, Category, ImportBatch, RawImport, Transaction
 from app.parsers import ParsedRow, ParseResult, detect_channel, get_parser
-from app.services.accounts import AccountResolver
+from app.services.accounts import PENDING_ACCOUNT_NAME, AccountResolver
 from app.services.categorizer import Categorizer
 from app.services.refund_matching import (
     extract_original_order_id,
@@ -115,22 +115,39 @@ class PreviewResult:
 
 
 def import_file(
-    session: Session, file_path: Path, original_name: str
+    session: Session,
+    file_path: Path,
+    original_name: str,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ) -> ImportResult:
-    """导入一个账单文件。自行 commit。"""
+    """导入一个账单文件。自行 commit。
+
+    date_from / date_to：可选的交易日期闭区间过滤（按 occurred_at 的日期）。
+    超出区间的行记为 filtered(date_out_of_range)，用于"按账户/按截止日"的
+    分段导入策略（如随手记只到 10-06、原始账单只从 10-06 起）。
+    """
     channel = detect_channel(file_path, original_name)
     parse_result = get_parser(channel).parse(file_path)
-    runner = _ImportRunner(session, channel, original_name, parse_result)
+    runner = _ImportRunner(
+        session, channel, original_name, parse_result,
+        date_from=date_from, date_to=date_to,
+    )
     result = runner.run()
     session.commit()
     return result
 
 
 def preview_file(
-    session: Session, file_bytes: bytes, original_name: str
+    session: Session,
+    file_bytes: bytes,
+    original_name: str,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ) -> PreviewResult:
     """解析文件并在 savepoint 内模拟导入，收集预览数据后回滚。
-    file_bytes 缓存至 _preview_cache 供 confirm_import 使用。
+    file_bytes 与日期过滤参数缓存至 _preview_cache 供 confirm_import 使用，
+    保证预览与正式导入用完全一致的过滤条件。
     """
     suffix = Path(original_name).suffix or ".dat"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -152,7 +169,8 @@ def preview_file(
     sp = session.begin_nested()
     try:
         runner = _ImportRunner(
-            session, channel, original_name, parse_result, collect_preview=True
+            session, channel, original_name, parse_result, collect_preview=True,
+            date_from=date_from, date_to=date_to,
         )
         runner.run()
         # rollback 前抓取账户名（含本次新建的）
@@ -182,6 +200,8 @@ def preview_file(
     _preview_cache[session_id] = {
         "file_bytes": file_bytes,
         "original_name": original_name,
+        "date_from": date_from,
+        "date_to": date_to,
         "cached_at": datetime.now(),
     }
 
@@ -230,6 +250,8 @@ def confirm_import(
 
     file_bytes: bytes = cached["file_bytes"]
     original_name: str = cached["original_name"]
+    date_from: date | None = cached.get("date_from")
+    date_to: date | None = cached.get("date_to")
 
     suffix = Path(original_name).suffix or ".dat"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -237,7 +259,10 @@ def confirm_import(
         tmp_path = Path(tmp.name)
 
     try:
-        result = import_file(session, tmp_path, original_name)
+        result = import_file(
+            session, tmp_path, original_name,
+            date_from=date_from, date_to=date_to,
+        )
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -357,12 +382,16 @@ class _ImportRunner:
         file_name: str,
         parse_result: ParseResult,
         collect_preview: bool = False,
+        date_from: date | None = None,
+        date_to: date | None = None,
     ) -> None:
         self.session = session
         self.channel = channel
         self.file_name = file_name
         self.parse_result = parse_result
         self.collect_preview = collect_preview
+        self.date_from = date_from
+        self.date_to = date_to
 
         self.resolver = AccountResolver(session, channel)
         self.categorizer = Categorizer(session)
@@ -440,6 +469,12 @@ class _ImportRunner:
         )
 
         for row in sorted(pr.rows, key=lambda r: r.occurred_at):
+            if self._out_of_range(row):
+                self._add_raw(row, action="filtered", reason="date_out_of_range")
+                self.result.filtered += 1  # type: ignore[union-attr]
+                if self.collect_preview:
+                    self._push_preview(row, "filtered", reason="date_out_of_range")
+                continue
             self._process_row(row)
 
         self._finalize_batch()
@@ -457,6 +492,15 @@ class _ImportRunner:
         self.batch.filtered_count = r.filtered
         self.batch.refund_merged_count = r.refund_merged
         self.batch.unmatched_refund_count = r.unmatched_refund
+
+    def _out_of_range(self, row: ParsedRow) -> bool:
+        """该行交易日期是否落在 [date_from, date_to] 闭区间之外。"""
+        d = row.occurred_at.date()
+        if self.date_from and d < self.date_from:
+            return True
+        if self.date_to and d > self.date_to:
+            return True
+        return False
 
     # ── 单行处理 ────────────────────────────────────────────────────────────
 
@@ -853,7 +897,8 @@ class _ImportRunner:
 
         if matched_by_to_side and existing.from_account_id != from_account_id:
             existing_from_name = self._acc_name_cache.get(existing.from_account_id or 0, "")
-            if existing_from_name == "未知支付方式":
+            # "未知支付方式" 为旧版占位账户名，保留兼容尚未重建的历史数据
+            if existing_from_name in (PENDING_ACCOUNT_NAME, "未知支付方式"):
                 existing.from_account_id = from_account_id
                 self._transfer_exact_index[exact_key].append(existing.id)
                 reason = f"已存在同日同金额还款，补正付款账户：{from_name} → {to_name}"
