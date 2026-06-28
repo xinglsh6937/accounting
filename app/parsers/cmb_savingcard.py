@@ -49,7 +49,7 @@ _PAGE_NUM_INLINE_RE = re.compile(r"\s+\d+/\d+\s+记账日期.*?Counter Party", r
 _ROW_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2})\s+CNY\s+"
     r"(-?[\d,]+\.\d{2})\s+"         # transaction amount
-    r"[\d,]+\.\d{2}\s+"             # online balance (ignored)
+    r"([\d,]+\.\d{2})\s+"          # online balance（联机余额，期末对账用）
     r"(.+?)(?=\n\d{4}-\d{2}-\d{2}\s+CNY|\n[-—]+|\Z)",
     re.DOTALL,
 )
@@ -105,21 +105,36 @@ class CmbSavingcardParser(BaseParser):
         card4 = am.group(2) if am else "未知"
 
         parsed: list[ParsedRow] = []
+        closing_balance: Decimal | None = None
+        closing_date: date | None = None
         for seq, rm in enumerate(_ROW_RE.finditer(full_text)):
             row = _parse_row(seq, rm, card4)
-            if row is not None:
-                parsed.append(row)
+            if row is None:
+                continue
+            parsed.append(row)
+            # 记录最晚一行的联机余额作为期末对账余额
+            try:
+                bal = Decimal(rm.group(3).replace(",", "")).quantize(Decimal("0.01"))
+            except (InvalidOperation, ValueError):
+                bal = None
+            row_date = row.occurred_at.date()
+            if bal is not None and (closing_date is None or row_date >= closing_date):
+                closing_balance = bal
+                closing_date = row_date
 
         return ParseResult(
             channel=self.channel,
             rows=parsed,
             period_start=period_start,
             period_end=period_end,
+            statement_balance=closing_balance,
+            statement_balance_date=closing_date,
+            statement_account_name=f"招商银行储蓄卡({card4})" if closing_balance is not None else None,
         )
 
 
 def _parse_row(seq: int, rm: re.Match, card4: str) -> ParsedRow | None:
-    date_str, amount_raw, rest = rm.groups()
+    date_str, amount_raw, _balance_raw, rest = rm.groups()
     # 标准化空白（移除跨行 / 页码残留）
     rest = " ".join(rest.split())
 

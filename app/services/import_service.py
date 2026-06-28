@@ -13,7 +13,7 @@ import json
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -32,6 +32,18 @@ from app.services.refund_matching import (
 
 # raw_imports 中"产生了实际效果"的 action（用于去重判断）
 _EFFECTIVE_ACTIONS = ("created", "merged_as_refund", "unmatched_refund")
+
+# 信用卡还款"账单入账日"与储蓄卡"实际转出日"常差 1~2 天，
+# 按 ±N 天窗口配对收款侧，避免同一笔还款既留待确认又双计。
+_REPAYMENT_DATE_WINDOW = 3
+
+
+def _date_offsets(window: int) -> list[int]:
+    """按"先同日、再就近"的顺序返回偏移：0, -1, +1, -2, +2, …"""
+    out = [0]
+    for i in range(1, window + 1):
+        out.extend((-i, i))
+    return out
 
 
 def _amount_key(amount: Decimal) -> str:
@@ -478,10 +490,28 @@ class _ImportRunner:
             self._process_row(row)
 
         self._finalize_batch()
+        self._apply_statement_balance()
         self.result.created_accounts = [
             a.name for a in self.resolver.created_accounts
         ]
         return self.result
+
+    def _apply_statement_balance(self) -> None:
+        """把账单期末对账余额写到对应账户（保留日期最新的一份）。"""
+        pr = self.parse_result
+        if pr.statement_balance is None or not pr.statement_account_name:
+            return
+        account = self.resolver.resolve_by_name(pr.statement_account_name)
+        if account is None:
+            return
+        # 仅当本次账单更晚（或账户尚无对账余额）时才覆盖
+        if (
+            account.statement_balance_date is None
+            or pr.statement_balance_date is None
+            or pr.statement_balance_date >= account.statement_balance_date
+        ):
+            account.statement_balance = pr.statement_balance
+            account.statement_balance_date = pr.statement_balance_date
 
     def _finalize_batch(self) -> None:
         assert self.batch is not None and self.result is not None
@@ -727,22 +757,33 @@ class _ImportRunner:
                 note="信用还款",
             )
 
+    def _pop_transfer_to_side(
+        self, to_account_id: int, base_date: date, amount_str: str
+    ) -> int | None:
+        """在 ±窗口天内找一笔到 to_account 的同额转账，命中则 pop 出 txn_id。"""
+        for offset in _date_offsets(_REPAYMENT_DATE_WINDOW):
+            d = (base_date + timedelta(days=offset)).isoformat()
+            bucket = self._transfer_to_index.get((to_account_id, d, amount_str))
+            if bucket:
+                return bucket.pop(0)
+        return None
+
     def _try_repayment_dedup_unknown_source(
         self, row: ParsedRow, to_account_id: int
     ) -> tuple[int, str, int | None] | None:
-        """来源账户未知的信用卡还款，先按收款侧/date/amount 去重。
+        """来源账户未知的信用卡还款，先按收款侧/amount/日期窗口去重。
 
-        信用卡 PDF 通常只写"跨行转账"，没有付款账户。若同日同金额还款
-        已由储蓄卡或随手记导入过，这里直接复用已有转账，避免预览阶段
-        为一条会被去重的记录创建"未知支付方式"。
+        信用卡 PDF 通常只写"跨行转账"，没有付款账户。若同金额还款已由储蓄卡或
+        随手记导入过（账单入账日与实际转出日可差 1~2 天），这里在 ±窗口天内
+        复用已有转账，避免为一条会被去重的记录创建"待确认"占位。
         """
-        date_str = row.occurred_at.date().isoformat()
         amount_str = _amount_key(row.amount)
-        bucket = self._transfer_to_index.get((to_account_id, date_str, amount_str))
-        if not bucket:
+        matched_id = self._pop_transfer_to_side(
+            to_account_id, row.occurred_at.date(), amount_str
+        )
+        if matched_id is None:
             return None
 
-        matched_id = bucket.pop(0)
         existing = self.session.get(Transaction, matched_id)
         if existing is None or existing.type != "transfer":
             return None
@@ -885,15 +926,21 @@ class _ImportRunner:
         date_str = row.occurred_at.date().isoformat()
         amount_str = _amount_key(row.amount)
         exact_key = (from_account_id, to_account_id, date_str, amount_str)
-        bucket = self._transfer_exact_index.get(exact_key)
         matched_by_to_side = False
-        if not bucket and allow_to_side:
-            bucket = self._transfer_to_index.get((to_account_id, date_str, amount_str))
-            matched_by_to_side = bool(bucket)
-        if not bucket:
+        bucket = self._transfer_exact_index.get(exact_key)
+        if bucket:
+            matched_id: int | None = bucket.pop(0)
+        elif allow_to_side:
+            # 收款侧 + 金额 + ±窗口天：吸收账单日与实际转出日的偏差
+            matched_id = self._pop_transfer_to_side(
+                to_account_id, row.occurred_at.date(), amount_str
+            )
+            matched_by_to_side = matched_id is not None
+        else:
+            matched_id = None
+        if matched_id is None:
             return None
 
-        matched_id = bucket.pop(0)
         existing = self.session.get(Transaction, matched_id)
         if existing is None or existing.type != "transfer":
             return None

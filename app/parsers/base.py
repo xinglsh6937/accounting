@@ -48,6 +48,12 @@ class ParseResult:
     rows: list[ParsedRow]
     period_start: date | None = None
     period_end: date | None = None
+    # 账单期末对账余额（用于与系统计算余额核对）。
+    # 目前仅储蓄卡流水可靠提供（末行联机余额）。
+    statement_balance: Decimal | None = None
+    statement_balance_date: date | None = None
+    # 该对账余额归属的账户名（解析器自带，import 时映射到真实账户）
+    statement_account_name: str | None = None
 
 
 class BaseParser(ABC):

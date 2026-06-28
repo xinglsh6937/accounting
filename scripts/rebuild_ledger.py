@@ -125,6 +125,21 @@ def _reconcile() -> None:
             flag = "  ⚠️待确认" if acc.sub_type == "pending" else ""
             print(f"  {acc.name[:20]:<20} {acc.sub_type or '':<14} ¥{bal:>14,.2f}  (笔数 {n}, 末 {last_s}){flag}")
 
+        # 对账：系统计算余额 vs 账单期末余额
+        print("\n=== 对账（系统余额 vs 账单期末余额）===")
+        recon = [a for a in accounts.values() if a.statement_balance is not None]
+        if not recon:
+            print("  （暂无账户带账单期末余额）")
+        for a in sorted(recon, key=lambda x: x.name):
+            sysbal = balances.get(a.id, Decimal("0"))
+            diff = sysbal - a.statement_balance
+            mark = "✅" if abs(diff) < Decimal("0.01") else "❌"
+            print(
+                f"  {mark} {a.name[:18]:<18} 系统 ¥{sysbal:>12,.2f}  "
+                f"账单 ¥{a.statement_balance:>12,.2f} ({a.statement_balance_date})  "
+                f"差 ¥{diff:>12,.2f}"
+            )
+
         # 待确认账户明细
         pending = session.scalars(
             select(Account).where(Account.sub_type == "pending")
