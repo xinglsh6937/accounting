@@ -430,6 +430,9 @@ class _ImportRunner:
         self._account_index: dict[tuple[int, str, str, str], list[int]] = defaultdict(list)
         self._transfer_exact_index: dict[tuple[int, int, str, str], list[int]] = defaultdict(list)
         self._transfer_to_index: dict[tuple[int, str, str], list[int]] = defaultdict(list)
+        # 转出侧索引：银行账单里把"招行→花呗还款 / 招行→代付"这类渠道转账的
+        # 转出腿又记成了一笔招行普通支出，需据此去重（见 _pop_transfer_from_side）。
+        self._transfer_from_index: dict[tuple[int, str, str], list[int]] = defaultdict(list)
         for txn in session.scalars(
             select(Transaction).where(
                 Transaction.type.in_(("expense", "income", "transfer"))
@@ -438,10 +441,12 @@ class _ImportRunner:
             date_str = txn.occurred_at.date().isoformat()
             amount_str = _amount_key(txn.amount)
             if txn.type == "transfer":
-                # transfer 只注册收款侧——避免转出侧被同账户合法支出误判
+                # transfer 只注册收款侧到 account_index——避免转出侧被同账户合法支出误判。
                 if txn.to_account_id:
                     self._account_index[(txn.to_account_id, date_str, "income", amount_str)].append(txn.id)
                     self._transfer_to_index[(txn.to_account_id, date_str, amount_str)].append(txn.id)
+                if txn.from_account_id:
+                    self._transfer_from_index[(txn.from_account_id, date_str, amount_str)].append(txn.id)
                 if txn.from_account_id and txn.to_account_id:
                     self._transfer_exact_index[
                         (txn.from_account_id, txn.to_account_id, date_str, amount_str)
@@ -741,6 +746,29 @@ class _ImportRunner:
                 )
             return
 
+        # 银行账单与渠道对同一笔蚂蚁信贷还款的收款账户判断可能不同
+        # （银行只写"支付宝信贷业务待还款账户"→借呗Pro，支付宝知道是花呗）。
+        # 转出腿都是招行同额同日，据转出侧去重，避免招行被双计。
+        matched_id = self._pop_transfer_from_side(
+            from_account.id, row.occurred_at.date(), _amount_key(row.amount)
+        )
+        if matched_id is not None:
+            existing = self.session.get(Transaction, matched_id)
+            to_name = self._acc_name_cache.get(
+                (existing.to_account_id if existing else None) or 0, "?"
+            )
+            from_name = self._acc_name_cache.get(from_account.id, f"#{from_account.id}")
+            reason = f"已记为转账转出：{from_name} → {to_name} ¥{row.amount}"
+            self._add_raw(row, action="deduplicated", linked_id=matched_id, reason=reason)
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason=reason, tx_type="transfer",
+                    from_account_id=from_account.id, to_account_id=to_account.id,
+                    note="信用还款",
+                )
+            return
+
         txn = self._new_transaction(
             row, type_="transfer",
             from_account_id=from_account.id,
@@ -764,6 +792,17 @@ class _ImportRunner:
         for offset in _date_offsets(_REPAYMENT_DATE_WINDOW):
             d = (base_date + timedelta(days=offset)).isoformat()
             bucket = self._transfer_to_index.get((to_account_id, d, amount_str))
+            if bucket:
+                return bucket.pop(0)
+        return None
+
+    def _pop_transfer_from_side(
+        self, from_account_id: int, base_date: date, amount_str: str
+    ) -> int | None:
+        """在 ±窗口天内找一笔从 from_account 转出的同额转账，命中则 pop 出 txn_id。"""
+        for offset in _date_offsets(_REPAYMENT_DATE_WINDOW):
+            d = (base_date + timedelta(days=offset)).isoformat()
+            bucket = self._transfer_from_index.get((from_account_id, d, amount_str))
             if bucket:
                 return bucket.pop(0)
         return None
@@ -976,6 +1015,29 @@ class _ImportRunner:
                     account_id=account.id, tx_type=row.direction,
                 )
             return
+
+        # 银行账单里的一笔支出，可能正是某渠道转账的转出腿（如招行→花呗还款、
+        # 招行→代付）在银行侧的原始记账。若 ±窗口内已存在从本账户转出的同额转账，
+        # 说明这笔资金已被那条转账计过，丢弃银行侧支出，避免同账户双计。
+        if row.direction == "expense":
+            matched_id = self._pop_transfer_from_side(
+                account.id, row.occurred_at.date(), _amount_key(row.amount)
+            )
+            if matched_id is not None:
+                existing = self.session.get(Transaction, matched_id)
+                to_name = self._acc_name_cache.get(
+                    (existing.to_account_id if existing else None) or 0, "?"
+                )
+                acc_name = self._acc_name_cache.get(account.id, f"#{account.id}")
+                reason = f"已记为转账转出：{acc_name} → {to_name} ¥{row.amount}"
+                self._add_raw(row, action="deduplicated", linked_id=matched_id, reason=reason)
+                self.result.deduplicated += 1  # type: ignore[union-attr]
+                if self.collect_preview:
+                    self._push_preview(
+                        row, "deduplicated", reason=reason,
+                        account_id=account.id, tx_type=row.direction,
+                    )
+                return
 
         category_id, _ = self.categorizer.categorize(
             row.counter_party, row.product_desc

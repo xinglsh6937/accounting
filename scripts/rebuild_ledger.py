@@ -31,15 +31,10 @@ from app.parsers.base import ParseError  # noqa: E402
 from app.services.balance import compute_all_balances  # noqa: E402
 from app.services.import_service import import_file  # noqa: E402
 
-# 账单覆盖不到、cutoff 之后保留随手记原样的账户
-KEEP_AFTER = [
-    "广发无限卡",
-    "广发银行信用卡(5850)",
-    "华宝证券",
-    "借呗Pro",
-    "京东白条",
-    "现金",
-]
+# 截止日之后一律不信随手记（用户 10/6 后未手动记账，统一以渠道/银行账单为事实）。
+# 之前保留组会让"招行→华宝/广发/代付"等随手记转账拖着有账单覆盖的账户重复计账，
+# 故清空。账单覆盖不到的账户（现金/华宝/广发等）在 cutoff 后保持 10/6 余额不变。
+KEEP_AFTER: list[str] = []
 
 # 只导入能反映资金流动的账单；排除京东/淘宝（订单记录，钱已由支付宝/微信体现）
 # 与 _副本 重复文件。按"先渠道账单（含背后账户）后银行账单"的顺序，
@@ -55,7 +50,8 @@ def _run_suishouji(cutoff: date) -> None:
         "--until", cutoff.isoformat(),
         "--keep-after", ",".join(KEEP_AFTER),
     ]
-    print(f"\n=== 导入随手记（≤{cutoff} 全量，之后仅 {KEEP_AFTER}）===")
+    tail = f"仅 {KEEP_AFTER}" if KEEP_AFTER else "之后全部丢弃（交给渠道/银行账单）"
+    print(f"\n=== 导入随手记（≤{cutoff} 全量，{tail}）===")
     r = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
     if r.returncode != 0:
         print("随手记导入失败，终止")

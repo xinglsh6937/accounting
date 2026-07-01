@@ -504,9 +504,11 @@ def import_transactions(
             if sheet_name == "支出":
                 if account1_id is None:
                     continue
+                # 随手记「支出」表里负数金额表示退款/冲正/平账（钱回到账户），
+                # 需按真实方向落账为 income，否则会被当成又一笔支出，符号翻倍出错。
                 created = _add_transaction(
                     session,
-                    type_="expense",
+                    type_="income" if amount_signed < 0 else "expense",
                     occurred_at=occurred_at,
                     amount=amount_abs,
                     account_id=account1_id,
@@ -521,9 +523,12 @@ def import_transactions(
                 if account1_id is None:
                     continue
                 # 退款、免债在余额上都是账户增加，金额取绝对值。
+                # 「收入」表里负数金额表示补税等真实支出（钱离开账户），按支出落账。
                 created = _add_transaction(
                     session,
-                    type_="income",
+                    type_="expense"
+                    if sheet_name == "收入" and amount_signed < 0
+                    else "income",
                     occurred_at=occurred_at,
                     amount=amount_abs,
                     account_id=account1_id,
