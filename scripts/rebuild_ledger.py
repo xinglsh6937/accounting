@@ -249,10 +249,11 @@ def main() -> None:
 
     _run_suishouji(cutoff)
     _import_bills(sources, cutoff)
-    _zero_out_accounts(cutoff)
-    _hide_accounts()
+    # 先应用人工修正（含删除广发手动合并条目），再对平清零，否则广发对不平
     from scripts.apply_manual_fixes import apply_manual_fixes
     apply_manual_fixes()
+    _zero_out_accounts(cutoff)
+    _hide_accounts()
     _reconcile()
     print("\n✓ 重建完成")
 

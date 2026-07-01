@@ -9,6 +9,10 @@
 - C6 借呗放款：支付宝「借呗Pro放款至银行卡」5 万实际进了招行储蓄卡。
   渠道记成「待确认→借呗Pro」，改为「借呗Pro→招行」，并删掉招行侧重复入账。
 - C12 闲鱼收入：一笔 7.13 闲鱼转账收入落到待确认账户，实际进支付宝余额。
+- C13 广发合并条目：随手记为省事把一批广发小额消费手动累加成一笔
+  (2025-11-04 ¥219.14)，与微信/支付宝逐笔明细重复。删合并条目、留逐笔明细。
+
+注意：本步须在 rebuild 的"对平清零"之前执行（删了合并条目才能正确对平广发）。
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ def apply_manual_fixes() -> None:
         cmb = ids.get("招商银行")
         jie = ids.get("借呗Pro")
         zfb = ids.get("支付宝")
+        gf = ids.get("广发银行信用卡(5850)")
         n = 0
 
         # C6：待确认→借呗Pro 5 万 → 借呗Pro→招行；删招行侧重复入账
@@ -69,6 +74,21 @@ def apply_manual_fixes() -> None:
                 )
             ).all():
                 x.account_id = zfb
+                n += 1
+
+        # C13：删除随手记手动累加的广发合并条目（与渠道逐笔明细重复）
+        if gf:
+            for x in s.scalars(
+                select(Transaction).where(
+                    Transaction.source_channel == "suishouji",
+                    Transaction.account_id == gf,
+                    Transaction.type == "expense",
+                    Transaction.amount == Decimal("219.14"),
+                    func.date(Transaction.occurred_at) == "2025-11-04",
+                    Transaction.counter_party.is_(None),
+                )
+            ).all():
+                s.delete(x)
                 n += 1
 
         s.commit()
