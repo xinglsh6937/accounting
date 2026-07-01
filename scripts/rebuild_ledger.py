@@ -31,10 +31,11 @@ from app.parsers.base import ParseError  # noqa: E402
 from app.services.balance import compute_all_balances  # noqa: E402
 from app.services.import_service import import_file  # noqa: E402
 
-# 截止日之后一律不信随手记（用户 10/6 后未手动记账，统一以渠道/银行账单为事实）。
-# 之前保留组会让"招行→华宝/广发/代付"等随手记转账拖着有账单覆盖的账户重复计账，
-# 故清空。账单覆盖不到的账户（现金/华宝/广发等）在 cutoff 后保持 10/6 余额不变。
-KEEP_AFTER: list[str] = []
+# 截止日之后一律不信随手记，统一以渠道/银行账单为事实——除广发外。
+# 广发信用卡 billing-sources 里没有账单，但随手记记的是对的（用户确认），
+# 故保留广发在 cutoff 之后的随手记流水（消费 + 还款），最终应还清为 0。
+# 随手记里广发的账户名（含旧的「广发无限卡」，已在 seed 归一到 5850）。
+KEEP_AFTER: list[str] = ["广发无限卡", "广发银行信用卡(5850)"]
 
 # 只导入能反映资金流动的账单；排除京东/淘宝（订单记录，钱已由支付宝/微信体现）
 # 与 _副本 重复文件。按"先渠道账单（含背后账户）后银行账单"的顺序，
@@ -101,7 +102,7 @@ def _zero_out_accounts(cutoff: date) -> None:
         return
     with next(get_session()) as session:
         balances = compute_all_balances(session)
-        for name in ZERO_OUT_ACCOUNTS:
+        for name, reason in ZERO_OUT_ACCOUNTS.items():
             acc = session.scalars(select(Account).where(Account.name == name)).first()
             if acc is None:
                 continue
@@ -114,14 +115,14 @@ def _zero_out_accounts(cutoff: date) -> None:
                     occurred_at=datetime(cutoff.year, cutoff.month, cutoff.day),
                     amount=-bal,
                     account_id=acc.id,
-                    note="清零：币种混算历史余额无意义",
+                    note=reason,
                     source_channel="manual",
                     source_order_id=f"zero_out_{acc.id}",
                     status="normal",
                 )
             )
         session.commit()
-        print(f"\n已清零账户：{ZERO_OUT_ACCOUNTS}")
+        print(f"\n已对平清零账户：{list(ZERO_OUT_ACCOUNTS)}")
 
 
 def _hide_accounts() -> None:
@@ -250,6 +251,8 @@ def main() -> None:
     _import_bills(sources, cutoff)
     _zero_out_accounts(cutoff)
     _hide_accounts()
+    from scripts.apply_manual_fixes import apply_manual_fixes
+    apply_manual_fixes()
     _reconcile()
     print("\n✓ 重建完成")
 
