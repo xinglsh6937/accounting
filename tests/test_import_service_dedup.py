@@ -102,6 +102,75 @@ def test_repayment_transfer_dedup_fills_unknown_source_account() -> None:
     assert raws[0].linked_transaction_id == existing.id
 
 
+def test_unknown_source_repayment_matches_saving_card_outflow() -> None:
+    """信用卡账单的还款入账来源未知时，若储蓄卡账单里有同额同期的转出，
+    应把那笔储蓄卡支出就地转成"储蓄卡→信用卡"转账，而不是新建待确认。
+    """
+    session = _session()
+    _seed_minimum(session)
+
+    savings = session.scalars(select(Account).where(Account.name == "招商银行")).one()
+    credit = session.scalars(select(Account).where(Account.name == "农行精粹白")).one()
+    unknown = session.scalars(select(Account).where(Account.name == "待确认账户")).one()
+
+    # 储蓄卡账单先入库：招行一笔"转账汇款"支出（即真实还款出账）
+    outflow = Transaction(
+        type="expense",
+        occurred_at=datetime(2026, 1, 9, 0, 0, 0),
+        amount=Decimal("35134.34"),
+        refunded_amount=Decimal("0"),
+        currency="CNY",
+        account_id=savings.id,
+        counter_party="邢龙胜",
+        source_channel="cmb_savingcard",
+        source_order_id="cmb-outflow",
+        status="normal",
+    )
+    session.add(outflow)
+    session.flush()
+
+    # 农行账单的还款入账：来源账户未知（payment_method 空），日期差 2 天
+    row = ParsedRow(
+        row_index=0,
+        occurred_at=datetime(2026, 1, 11, 0, 0, 0),
+        amount=Decimal("35134.34"),
+        direction="income",
+        counter_party="农行精粹白",
+        product_desc="跨行转账",
+        payment_method="",
+        source_category="信用借还",
+        source_status="还款成功",
+        source_order_id="abc-repay",
+        raw={},
+    )
+    parse = ParseResult(
+        channel="abc_creditcard",
+        period_start=date(2026, 1, 1),
+        period_end=date(2026, 1, 31),
+        rows=[row],
+    )
+
+    result = _ImportRunner(session, "abc_creditcard", "abc.pdf", parse).run()
+
+    assert result.created == 0
+    assert result.deduplicated == 1
+    # 那笔储蓄卡支出被就地转成 招行→农行 转账
+    conv = session.get(Transaction, outflow.id)
+    assert conv.type == "transfer"
+    assert conv.from_account_id == savings.id
+    assert conv.to_account_id == credit.id
+    assert conv.account_id is None
+    # 没有新建指向待确认账户的交易
+    pending_txns = session.scalars(
+        select(Transaction).where(
+            (Transaction.from_account_id == unknown.id)
+            | (Transaction.to_account_id == unknown.id)
+            | (Transaction.account_id == unknown.id)
+        )
+    ).all()
+    assert pending_txns == []
+
+
 def test_unknown_source_repayment_dedup_does_not_create_unknown_account() -> None:
     session = _session()
     _seed_minimum(session)

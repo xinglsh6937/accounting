@@ -433,6 +433,13 @@ class _ImportRunner:
         # 转出侧索引：银行账单里把"招行→花呗还款 / 招行→代付"这类渠道转账的
         # 转出腿又记成了一笔招行普通支出，需据此去重（见 _pop_transfer_from_side）。
         self._transfer_from_index: dict[tuple[int, str, str], list[int]] = defaultdict(list)
+        # 储蓄卡转出金额索引：信用卡账单的"还款入账"来源账户未知，靠此在储蓄卡账单里
+        # 反查同额同期的转出，把还款自动落成"储蓄卡→信用卡"（见 _pop_saving_outflow）。
+        self._saving_card_ids: set[int] = {
+            a.id for a in session.scalars(select(Account)).all()
+            if a.sub_type == "saving_card"
+        }
+        self._saving_outflow_index: dict[str, list[int]] = defaultdict(list)
         for txn in session.scalars(
             select(Transaction).where(
                 Transaction.type.in_(("expense", "income", "transfer"))
@@ -453,6 +460,8 @@ class _ImportRunner:
                     ].append(txn.id)
             elif txn.account_id:
                 self._account_index[(txn.account_id, date_str, txn.type, amount_str)].append(txn.id)
+                if txn.type == "expense" and txn.account_id in self._saving_card_ids:
+                    self._saving_outflow_index[amount_str].append(txn.id)
 
         # 已加载的账户名缓存（用于 dedup reason 显示）
         self._acc_name_cache: dict[int, str] = {
@@ -562,6 +571,14 @@ class _ImportRunner:
             self.result.filtered += 1  # type: ignore[union-attr]
             if self.collect_preview:
                 self._push_preview(row, "filtered", reason="transaction_closed")
+            return
+
+        # 2b. 0 元流水 -> 过滤（无余额影响，如亲友代付里的 0 元占位）
+        if row.amount == 0:
+            self._add_raw(row, action="filtered", reason="zero_amount")
+            self.result.filtered += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(row, "filtered", reason="zero_amount")
             return
 
         # 3. 亲友代付 -> transfer
@@ -723,6 +740,32 @@ class _ImportRunner:
                     )
                 return
 
+            # 来源账户未知，但储蓄卡账单里有同额同期的转出（如招行"转账汇款 邢龙胜"），
+            # 说明这笔信用卡还款正是从该储蓄卡还的：把那笔储蓄卡支出就地转成
+            # "储蓄卡→信用卡"转账，避免既建"待确认"又在储蓄卡侧重复计一笔支出。
+            outflow = self._pop_saving_outflow(
+                row.occurred_at.date(), _amount_key(row.amount)
+            )
+            if outflow is not None:
+                src_id = outflow.account_id
+                outflow.type = "transfer"
+                outflow.from_account_id = src_id
+                outflow.to_account_id = to_account.id
+                outflow.account_id = None
+                outflow.note = "信用还款"
+                src_name = self._acc_name_cache.get(src_id or 0, f"#{src_id}")
+                to_name = self._acc_name_cache.get(to_account.id, f"#{to_account.id}")
+                reason = f"匹配储蓄卡转出，落为转账：{src_name} → {to_name} ¥{row.amount}"
+                self._add_raw(row, action="deduplicated", linked_id=outflow.id, reason=reason)
+                self.result.deduplicated += 1  # type: ignore[union-attr]
+                if self.collect_preview:
+                    self._push_preview(
+                        row, "deduplicated", reason=reason, tx_type="transfer",
+                        from_account_id=src_id, to_account_id=to_account.id,
+                        note="信用还款",
+                    )
+                return
+
         from_account, _ = self.resolver.resolve(row.payment_method)
         if from_account.id == to_account.id:
             self._add_raw(row, action="filtered", reason="repayment_same_account")
@@ -806,6 +849,29 @@ class _ImportRunner:
             if bucket:
                 return bucket.pop(0)
         return None
+
+    def _pop_saving_outflow(
+        self, base_date: date, amount_str: str
+    ) -> Transaction | None:
+        """在 ±窗口天内，从储蓄卡账单里找一笔同额的转出（expense），作为信用卡
+        还款的真实来源账户。命中则从索引移除并返回该交易，供转成"储蓄卡→信用卡"。
+        """
+        bucket = self._saving_outflow_index.get(amount_str)
+        if not bucket:
+            return None
+        best_id: int | None = None
+        best_txn: Transaction | None = None
+        best_gap = _REPAYMENT_DATE_WINDOW + 1
+        for tid in bucket:
+            txn = self.session.get(Transaction, tid)
+            if txn is None or txn.type != "expense" or txn.account_id is None:
+                continue
+            gap = abs((txn.occurred_at.date() - base_date).days)
+            if gap <= _REPAYMENT_DATE_WINDOW and gap < best_gap:
+                best_gap, best_id, best_txn = gap, tid, txn
+        if best_id is not None:
+            bucket.remove(best_id)
+        return best_txn
 
     def _try_repayment_dedup_unknown_source(
         self, row: ParsedRow, to_account_id: int
