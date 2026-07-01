@@ -103,6 +103,10 @@ ACCOUNT_MATCH_KEYS: dict[str, list[str]] = {
     ],
 }
 
+# 陈年旧账 / 已结清的一次性账户：重建后置为 inactive，
+# 从账户列表与总览净值中隐藏（余额仍在库，只是不展示）。
+HIDDEN_ACCOUNTS: list[str] = ["bui费"]
+
 # ─── 项目（随手记历史项目） ───────────────────────────────────────────────────
 
 PROJECTS: list[tuple[str, str]] = [

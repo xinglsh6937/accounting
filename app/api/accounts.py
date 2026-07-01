@@ -21,9 +21,11 @@ router = APIRouter(prefix="/api/accounts", tags=["accounts"])
 
 @router.get("", response_model=list[AccountOut])
 def list_accounts(session: Session = Depends(get_session)) -> list[AccountOut]:
-    """账户列表，含实时余额 + 对账差额。"""
+    """账户列表，含实时余额 + 对账差额。隐藏（inactive）账户不返回。"""
     accounts = session.scalars(
-        select(Account).order_by(Account.sort_order, Account.id)
+        select(Account)
+        .where(Account.status != "inactive")
+        .order_by(Account.sort_order, Account.id)
     ).all()
     balances = compute_all_balances(session)
     out: list[AccountOut] = []

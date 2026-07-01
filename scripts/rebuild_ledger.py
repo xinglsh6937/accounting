@@ -92,6 +92,23 @@ def _import_bills(sources: Path, cutoff: date) -> None:
                 print(f"  [ERROR] {f.name}: {exc}")
 
 
+def _hide_accounts() -> None:
+    from app.core.seed import HIDDEN_ACCOUNTS
+
+    if not HIDDEN_ACCOUNTS:
+        return
+    with next(get_session()) as session:
+        n = 0
+        for name in HIDDEN_ACCOUNTS:
+            acc = session.scalars(select(Account).where(Account.name == name)).first()
+            if acc and acc.status != "inactive":
+                acc.status = "inactive"
+                n += 1
+        session.commit()
+        if n:
+            print(f"\n已隐藏账户（inactive）：{HIDDEN_ACCOUNTS}")
+
+
 def _reconcile() -> None:
     with next(get_session()) as session:
         balances = compute_all_balances(session)
@@ -199,6 +216,7 @@ def main() -> None:
 
     _run_suishouji(cutoff)
     _import_bills(sources, cutoff)
+    _hide_accounts()
     _reconcile()
     print("\n✓ 重建完成")
 

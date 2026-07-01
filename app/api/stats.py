@@ -55,9 +55,11 @@ def overview(session: Session = Depends(get_session)) -> dict:
     prev_expense = _sum("expense", prev_start, prev_end)
     prev_income = _sum("income", prev_start, prev_end)
 
-    # 账户余额
+    # 账户余额（隐藏账户不计入总览与净值）
     accounts = session.scalars(
-        select(Account).order_by(Account.sort_order, Account.id)
+        select(Account)
+        .where(Account.status != "inactive")
+        .order_by(Account.sort_order, Account.id)
     ).all()
     balances = compute_all_balances(session)
     account_list = [
