@@ -136,23 +136,6 @@ class AccountResolver:
             acc = self._create(name)
         return acc
 
-    def get_proxy_account(self) -> Account:
-        """取"代付（老婆）"虚拟账户。"""
-        acc = self.session.scalars(
-            select(Account).where(Account.sub_type == "proxy_payment")
-        ).first()
-        if acc is None:  # 理论上 seed 已创建，兜底
-            acc = Account(
-                name="代付（老婆）",
-                account_type="asset",
-                sub_type="proxy_payment",
-                match_keys="[]",
-                note="承接亲属卡 / 亲友代付的 transfer 目的账户",
-            )
-            self.session.add(acc)
-            self.session.flush()
-        return acc
-
     def _create(self, name: str) -> Account:
         atype, subtype = guess_account_kind(name, self.channel)
         acc = Account(

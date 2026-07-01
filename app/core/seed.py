@@ -40,6 +40,7 @@ SYSTEM_CATEGORIES: list[tuple[str, str]] = [
     ("未分类",            "both"),
     ("未匹配退款（待复核）", "income"),
     ("余额调整",          "both"),
+    ("代付（老婆）",       "expense"),
 ]
 
 # ─── 账户（随手记历史账户 + 系统虚拟账户） ──────────────────────────────────
@@ -77,7 +78,6 @@ ACCOUNTS: list[tuple[str, str, str, int]] = [
     # 系统虚拟账户
     ("外汇账户",    "asset",    "forex",          991),
     ("待确认账户",  "asset",    "pending",        998),
-    ("代付（老婆）", "asset",    "proxy_payment",  999),
 ]
 
 # 账户归一：同一实体在随手记 / 微信 / 支付宝 / 银行账单里的不同名字，

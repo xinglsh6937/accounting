@@ -1,7 +1,7 @@
 """导入服务：编排一次账单导入的完整流程。
 
 流程（详见 docs/product-design.md §8）：
-  解析 -> 去重 -> 退款合并 -> 代付 transfer -> 自动归类
+  解析 -> 去重 -> 退款合并 -> 代付支出 -> 自动归类
   -> 写 raw_imports + transactions + import_batches
 
 支持两步式导入：preview_file() 在 savepoint 内模拟，confirm_import() 正式提交。
@@ -36,6 +36,10 @@ _EFFECTIVE_ACTIONS = ("created", "merged_as_refund", "unmatched_refund")
 # 信用卡还款"账单入账日"与储蓄卡"实际转出日"常差 1~2 天，
 # 按 ±N 天窗口配对收款侧，避免同一笔还款既留待确认又双计。
 _REPAYMENT_DATE_WINDOW = 3
+
+# 代付（老婆）：亲友代付记为付款卡上的支出（不计资产），归入此类目、备注此标记。
+DAIFU_CATEGORY_NAME = "代付（老婆）"
+DAIFU_NOTE = "亲友代付"
 
 
 def _date_offsets(window: int) -> list[int]:
@@ -468,6 +472,21 @@ class _ImportRunner:
             a.id: a.name for a in session.scalars(select(Account)).all()
         }
 
+        # 代付（老婆）类目 id + 现有代付支出索引：
+        # 亲友代付记录（来自微信/支付宝）无商户详情，银行账单行有；导入银行账单时
+        # 按 (账户, 金额) ±窗口匹配已有代付支出，把商户/摘要补写进去（见 _handle_normal）。
+        self._daifu_category_id: int | None = self.session.scalar(
+            select(Category.id).where(Category.name == DAIFU_CATEGORY_NAME)
+        )
+        self._daifu_index: dict[tuple[int, str], list[int]] = defaultdict(list)
+        for txn in session.scalars(
+            select(Transaction).where(
+                Transaction.type == "expense", Transaction.note == DAIFU_NOTE
+            )
+        ):
+            if txn.account_id:
+                self._daifu_index[(txn.account_id, _amount_key(txn.amount))].append(txn.id)
+
         self.batch: ImportBatch | None = None
         self.result: ImportResult | None = None
 
@@ -581,7 +600,7 @@ class _ImportRunner:
                 self._push_preview(row, "filtered", reason="zero_amount")
             return
 
-        # 3. 亲友代付 -> transfer
+        # 3. 亲友代付 -> 付款卡支出（代付老婆）
         if row.source_category == "亲友代付":
             self._handle_proxy(row)
             return
@@ -618,37 +637,31 @@ class _ImportRunner:
         self._handle_normal(row)
 
     def _handle_proxy(self, row: ParsedRow) -> None:
-        account, _ = self.resolver.resolve(row.payment_method)
-        proxy = self.resolver.get_proxy_account()
-        if row.source_status == "退款成功":
-            from_id, to_id = proxy.id, account.id
-            note = "亲友代付-退款"
-        else:
-            from_id, to_id = account.id, proxy.id
-            note = "亲友代付"
+        """亲友代付（我帮老婆付）：记为付款卡上的支出，归"代付（老婆）"类目，
+        不再转入代付资产账户（代付是支出、不是我的资产）。商户详情后续由银行账单补。
 
-        dedup = self._try_transfer_dedup(row, from_id, to_id)
-        if dedup is not None:
-            linked_id, reason = dedup
-            self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
-            self.result.deduplicated += 1  # type: ignore[union-attr]
-            if self.collect_preview:
-                self._push_preview(
-                    row, "deduplicated", reason=reason, tx_type="transfer",
-                    from_account_id=from_id, to_account_id=to_id, note=note,
-                )
+        退款走标准退款关联，冲减对应的代付支出。
+        """
+        if row.source_status == "退款成功":
+            self._handle_refund(row)
             return
 
+        account, _ = self.resolver.resolve(row.payment_method)
         txn = self._new_transaction(
-            row, type_="transfer",
-            from_account_id=from_id, to_account_id=to_id, note=note,
+            row, type_="expense",
+            account_id=account.id,
+            category_id=self._daifu_category_id,
+            note=DAIFU_NOTE,
         )
+        if account.id is not None:
+            self._daifu_index[(account.id, _amount_key(row.amount))].append(txn.id)
         self._add_raw(row, action="created", linked_id=txn.id)
         self.result.created += 1  # type: ignore[union-attr]
         if self.collect_preview:
             self._push_preview(
-                row, "create", tx_type="transfer",
-                from_account_id=from_id, to_account_id=to_id, note=note,
+                row, "create", tx_type="expense",
+                account_id=account.id, category_id=self._daifu_category_id,
+                note=DAIFU_NOTE,
             )
 
     def _handle_refund(self, row: ParsedRow) -> None:
@@ -849,6 +862,38 @@ class _ImportRunner:
             if bucket:
                 return bucket.pop(0)
         return None
+
+    def _pop_daifu_expense(
+        self, account_id: int, base_date: date, amount_str: str
+    ) -> Transaction | None:
+        """在 ±窗口天内找一笔同账户同额的代付支出（无商户），命中则移出索引并返回。"""
+        bucket = self._daifu_index.get((account_id, amount_str))
+        if not bucket:
+            return None
+        best: Transaction | None = None
+        best_gap = _REPAYMENT_DATE_WINDOW + 1
+        for tid in list(bucket):
+            txn = self.session.get(Transaction, tid)
+            if txn is None:
+                continue
+            gap = abs((txn.occurred_at.date() - base_date).days)
+            if gap <= _REPAYMENT_DATE_WINDOW and gap < best_gap:
+                best_gap, best = gap, txn
+        if best is not None:
+            bucket.remove(best.id)
+        return best
+
+    def _enrich_daifu(self, existing: Transaction, row: ParsedRow) -> None:
+        """用银行账单行的商户/摘要补充代付支出（代付记录本身无商户详情）。
+        保留其"代付（老婆）"类目与备注，仅补商户信息。"""
+        if row.counter_party:
+            existing.counter_party = row.counter_party
+        if row.product_desc:
+            existing.product_desc = row.product_desc
+        key = (existing.account_id, _amount_key(existing.amount))
+        bucket = self._daifu_index.get(key)
+        if bucket and existing.id in bucket:
+            bucket.remove(existing.id)
 
     def _pop_saving_outflow(
         self, base_date: date, amount_str: str
@@ -1072,10 +1117,20 @@ class _ImportRunner:
     def _handle_normal(self, row: ParsedRow) -> None:
         account, discounts = self.resolver.resolve(row.payment_method)
 
-        # 跨渠道账户指纹去重
+        # 跨渠道账户指纹去重（精确同日）
         dedup = self._try_account_dedup(row, row.direction, account.id)
         if dedup is not None:
             linked_id, reason = dedup
+            existing = self.session.get(Transaction, linked_id)
+            # 若匹到的是"代付支出"（来自微信/支付宝、无商户详情），用银行账单行的
+            # 商户/摘要补上——两份数据互补：代付出处 + 银行商户详情。
+            if (
+                row.direction == "expense"
+                and existing is not None
+                and existing.note == DAIFU_NOTE
+            ):
+                self._enrich_daifu(existing, row)
+                reason = f"补详情到代付支出：{row.counter_party or ''} ¥{row.amount}"
             self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
             self.result.deduplicated += 1  # type: ignore[union-attr]
             if self.collect_preview:
@@ -1085,10 +1140,9 @@ class _ImportRunner:
                 )
             return
 
-        # 银行账单里的一笔支出，可能正是某渠道转账的转出腿（如招行→花呗还款、
-        # 招行→代付）在银行侧的原始记账。若 ±窗口内已存在从本账户转出的同额转账，
-        # 说明这笔资金已被那条转账计过，丢弃银行侧支出，避免同账户双计。
         if row.direction == "expense":
+            # 银行账单里的一笔支出，可能正是某渠道转账的转出腿（如招行→花呗还款）
+            # 在银行侧的原始记账。若 ±窗口内已存在从本账户转出的同额转账，去重避免双计。
             matched_id = self._pop_transfer_from_side(
                 account.id, row.occurred_at.date(), _amount_key(row.amount)
             )
@@ -1100,6 +1154,23 @@ class _ImportRunner:
                 acc_name = self._acc_name_cache.get(account.id, f"#{account.id}")
                 reason = f"已记为转账转出：{acc_name} → {to_name} ¥{row.amount}"
                 self._add_raw(row, action="deduplicated", linked_id=matched_id, reason=reason)
+                self.result.deduplicated += 1  # type: ignore[union-attr]
+                if self.collect_preview:
+                    self._push_preview(
+                        row, "deduplicated", reason=reason,
+                        account_id=account.id, tx_type=row.direction,
+                    )
+                return
+
+            # 代付支出 ±窗口补详情：银行账单入账日与渠道交易日常差 1~2 天，精确同日
+            # 匹不上时，在窗口内找同账户同额的代付支出，补商户详情并去重。
+            daifu = self._pop_daifu_expense(
+                account.id, row.occurred_at.date(), _amount_key(row.amount)
+            )
+            if daifu is not None:
+                self._enrich_daifu(daifu, row)
+                reason = f"补详情到代付支出：{row.counter_party or ''} ¥{row.amount}"
+                self._add_raw(row, action="deduplicated", linked_id=daifu.id, reason=reason)
                 self.result.deduplicated += 1  # type: ignore[union-attr]
                 if self.collect_preview:
                     self._push_preview(
