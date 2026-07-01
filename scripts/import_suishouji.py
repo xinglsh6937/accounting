@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections import defaultdict
 from datetime import date, datetime
@@ -290,10 +291,16 @@ def upsert_accounts(session, names: list[str], dry_run: bool) -> dict[str, int]:
     existing = {a.name: a.id for a in session.scalars(select(Account))}
     name_to_id: dict[str, int] = dict(existing)
 
+    # 别名归一：随手记里的账户名若已登记为某 canonical 账户的 match_key，
+    # 直接指向该账户，避免重建出碎片账户（如「广发无限卡」→「广发银行信用卡(5850)」）。
+    for acc in session.scalars(select(Account)):
+        for key in json.loads(acc.match_keys or "[]"):
+            name_to_id.setdefault(key, acc.id)
+
     created = 0
     fake_id = -1
     for name in names:
-        if name in existing:
+        if name in name_to_id:
             continue
         account_type, sub_type = ACCOUNT_TYPE_MAP.get(name, ("asset", "other"))
         if dry_run:
