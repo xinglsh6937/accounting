@@ -167,6 +167,96 @@ def test_proxy_payment_is_expense_and_enriched_by_bank_statement() -> None:
     assert len(session.scalars(select(Transaction).where(Transaction.type == "expense")).all()) == 1
 
 
+def test_refund_matches_original_even_when_deduped_to_bank_row() -> None:
+    """先导银行账单、后导支付宝：支付宝原始消费被去重到银行行上，
+    支付宝退款仍应通过 raw_imports 追回原交易并冲减，不产生虚增收入。"""
+    session = _session()
+    _seed_minimum(session)
+    agri = session.scalars(select(Account).where(Account.name == "农行精粹白")).one()
+
+    # 银行账单先入库：一笔农行消费（原交易）
+    bank = Transaction(
+        type="expense",
+        occurred_at=datetime(2026, 3, 10, 0, 0, 0),
+        amount=Decimal("300.00"),
+        refunded_amount=Decimal("0"),
+        currency="CNY",
+        account_id=agri.id,
+        counter_party="某商户",
+        source_channel="abc_creditcard",
+        source_order_id="abc-x",
+        status="normal",
+    )
+    session.add(bank)
+    session.commit()
+
+    # 后导支付宝：同一笔消费（去重到银行行）+ 其退款
+    orig = ParsedRow(
+        row_index=0, occurred_at=datetime(2026, 3, 10, 0, 0, 0),
+        amount=Decimal("300.00"), direction="expense",
+        counter_party="某商户", product_desc="消费",
+        payment_method="农行精粹白", source_order_id="ORD1", raw={},
+    )
+    refund = ParsedRow(
+        row_index=1, occurred_at=datetime(2026, 3, 12, 0, 0, 0),
+        amount=Decimal("300.00"), direction="income",
+        counter_party="某商户", product_desc="退款",
+        payment_method="农行精粹白", source_status="退款成功",
+        source_order_id="ORD1_r1", raw={},
+    )
+    parse = ParseResult(channel="alipay", period_start=date(2026, 3, 1),
+                        period_end=date(2026, 3, 31), rows=[orig, refund])
+    res = _ImportRunner(session, "alipay", "ali.csv", parse).run()
+
+    assert res.refund_merged == 1          # 退款匹配到了原交易
+    assert res.unmatched_refund == 0        # 没有虚增"未匹配退款"收入
+    assert session.get(Transaction, bank.id).refunded_amount == Decimal("300.00")
+
+
+def test_proxy_dedups_and_tags_when_bank_row_imported_first() -> None:
+    """先导银行账单、后导支付宝亲友代付：应把已有银行支出标成代付，不重复新建。"""
+    session = _session()
+    _seed_minimum(session)
+    agri = session.scalars(select(Account).where(Account.name == "农行精粹白")).one()
+    daifu_cat = session.scalars(
+        select(Category).where(Category.name == "代付（老婆）")
+    ).one()
+
+    bank = Transaction(
+        type="expense",
+        occurred_at=datetime(2026, 3, 15, 0, 0, 0),
+        amount=Decimal("128.00"),
+        refunded_amount=Decimal("0"),
+        currency="CNY",
+        account_id=agri.id,
+        counter_party="支付宝，北京盒马",
+        source_channel="abc_creditcard",
+        source_order_id="abc-y",
+        status="normal",
+    )
+    session.add(bank)
+    session.commit()
+
+    proxy = ParsedRow(
+        row_index=0, occurred_at=datetime(2026, 3, 16, 0, 0, 0),
+        amount=Decimal("128.00"), direction="expense",
+        counter_party="老婆", product_desc="亲友银行卡",
+        payment_method="农行精粹白", source_category="亲友代付",
+        source_order_id="ali-proxy-z", raw={},
+    )
+    parse = ParseResult(channel="alipay", period_start=date(2026, 3, 1),
+                        period_end=date(2026, 3, 31), rows=[proxy])
+    res = _ImportRunner(session, "alipay", "ali.csv", parse).run()
+
+    assert res.created == 0
+    assert res.deduplicated == 1
+    # 只有银行那一笔，且被标成代付
+    exps = session.scalars(select(Transaction).where(Transaction.type == "expense")).all()
+    assert len(exps) == 1
+    assert exps[0].note == "亲友代付"
+    assert exps[0].category_id == daifu_cat.id
+
+
 def test_unknown_source_repayment_matches_saving_card_outflow() -> None:
     """信用卡账单的还款入账来源未知时，若储蓄卡账单里有同额同期的转出，
     应把那笔储蓄卡支出就地转成"储蓄卡→信用卡"转账，而不是新建待确认。
@@ -187,6 +277,7 @@ def test_unknown_source_repayment_matches_saving_card_outflow() -> None:
         currency="CNY",
         account_id=savings.id,
         counter_party="邢龙胜",
+        product_desc="转账汇款",
         source_channel="cmb_savingcard",
         source_order_id="cmb-outflow",
         status="normal",

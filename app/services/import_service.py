@@ -42,6 +42,13 @@ DAIFU_CATEGORY_NAME = "代付（老婆）"
 DAIFU_NOTE = "亲友代付"
 
 
+def _is_transfer_like(product_desc: str | None) -> bool:
+    """摘要是否为"转账/汇款"类（用于把储蓄卡转出与还款配对，排除普通商户消费）。"""
+    if not product_desc:
+        return False
+    return any(k in product_desc for k in ("转账", "汇款"))
+
+
 def _date_offsets(window: int) -> list[int]:
     """按"先同日、再就近"的顺序返回偏移：0, -1, +1, -2, +2, …"""
     out = [0]
@@ -464,7 +471,13 @@ class _ImportRunner:
                     ].append(txn.id)
             elif txn.account_id:
                 self._account_index[(txn.account_id, date_str, txn.type, amount_str)].append(txn.id)
-                if txn.type == "expense" and txn.account_id in self._saving_card_ids:
+                # 仅把储蓄卡上"转账/汇款"类支出登记为可配对的还款转出，避免用普通商户
+                # 消费（快捷支付/银联无卡消费）去误配信用卡还款而抹掉真实消费。
+                if (
+                    txn.type == "expense"
+                    and txn.account_id in self._saving_card_ids
+                    and _is_transfer_like(txn.product_desc)
+                ):
                     self._saving_outflow_index[amount_str].append(txn.id)
 
         # 已加载的账户名缓存（用于 dedup reason 显示）
@@ -647,6 +660,25 @@ class _ImportRunner:
             return
 
         account, _ = self.resolver.resolve(row.payment_method)
+
+        # 若银行账单已先记了这笔（同账户同额，精确同日或 ±窗口），说明是同一笔消费的
+        # 银行侧记账——把它标成"代付（老婆）"支出即可，不重复新建（否则导入顺序反了会双计）。
+        existing = self._pop_expense_for_proxy(
+            account.id, row.occurred_at.date(), _amount_key(row.amount)
+        )
+        if existing is not None:
+            existing.category_id = self._daifu_category_id
+            existing.note = DAIFU_NOTE
+            self._add_raw(row, action="deduplicated", linked_id=existing.id,
+                          reason="银行账单已记，标记为代付（老婆）")
+            self.result.deduplicated += 1  # type: ignore[union-attr]
+            if self.collect_preview:
+                self._push_preview(
+                    row, "deduplicated", reason="标记为代付（老婆）",
+                    account_id=account.id, tx_type="expense", note=DAIFU_NOTE,
+                )
+            return
+
         txn = self._new_transaction(
             row, type_="expense",
             account_id=account.id,
@@ -863,6 +895,20 @@ class _ImportRunner:
                 return bucket.pop(0)
         return None
 
+    def _pop_expense_for_proxy(
+        self, account_id: int, base_date: date, amount_str: str
+    ) -> Transaction | None:
+        """亲友代付找已入库的同账户同额普通支出（银行账单先导入的情形），±窗口。
+        命中则从账户指纹索引移出并返回，供标记为代付、避免重复新建。"""
+        for offset in _date_offsets(_REPAYMENT_DATE_WINDOW):
+            d = (base_date + timedelta(days=offset)).isoformat()
+            bucket = self._account_index.get((account_id, d, "expense", amount_str))
+            while bucket:
+                txn = self.session.get(Transaction, bucket.pop(0))
+                if txn is not None and txn.note != DAIFU_NOTE:
+                    return txn
+        return None
+
     def _pop_daifu_expense(
         self, account_id: int, base_date: date, amount_str: str
     ) -> Transaction | None:
@@ -885,15 +931,22 @@ class _ImportRunner:
 
     def _enrich_daifu(self, existing: Transaction, row: ParsedRow) -> None:
         """用银行账单行的商户/摘要补充代付支出（代付记录本身无商户详情）。
-        保留其"代付（老婆）"类目与备注，仅补商户信息。"""
+        保留其"代付（老婆）"类目与备注，仅补商户信息。
+        同步从两个索引移除该笔，避免被第二条银行行重复配对。"""
         if row.counter_party:
             existing.counter_party = row.counter_party
         if row.product_desc:
             existing.product_desc = row.product_desc
-        key = (existing.account_id, _amount_key(existing.amount))
-        bucket = self._daifu_index.get(key)
-        if bucket and existing.id in bucket:
-            bucket.remove(existing.id)
+        amount_str = _amount_key(existing.amount)
+        dbucket = self._daifu_index.get((existing.account_id, amount_str))
+        if dbucket and existing.id in dbucket:
+            dbucket.remove(existing.id)
+        date_str = existing.occurred_at.date().isoformat()
+        abucket = self._account_index.get(
+            (existing.account_id, date_str, "expense", amount_str)
+        )
+        if abucket and existing.id in abucket:
+            abucket.remove(existing.id)
 
     def _pop_saving_outflow(
         self, base_date: date, amount_str: str
