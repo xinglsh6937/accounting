@@ -75,7 +75,6 @@ ACCOUNTS: list[tuple[str, str, str, int]] = [
     ("天天基金",    "asset",     "other",          221),
     ("你财富",      "asset",     "other",          222),
     # 系统虚拟账户
-    ("证券账户",    "asset",    "securities",     990),
     ("外汇账户",    "asset",    "forex",          991),
     ("待确认账户",  "asset",    "pending",        998),
     ("代付（老婆）", "asset",    "proxy_payment",  999),
@@ -105,7 +104,11 @@ ACCOUNT_MATCH_KEYS: dict[str, list[str]] = {
 
 # 陈年旧账 / 已结清的一次性账户：重建后置为 inactive，
 # 从账户列表与总览净值中隐藏（余额仍在库，只是不展示）。
-HIDDEN_ACCOUNTS: list[str] = ["bui费"]
+HIDDEN_ACCOUNTS: list[str] = ["bui费", "日元"]
+
+# 币种混算等历史遗留、余额无意义的账户：重建后补一笔 adjustment 清零。
+# 日元为 2018 日本行账户，随手记用人民币入账、日元记支出，余额是混算假数。
+ZERO_OUT_ACCOUNTS: list[str] = ["日元"]
 
 # ─── 项目（随手记历史项目） ───────────────────────────────────────────────────
 

@@ -92,6 +92,38 @@ def _import_bills(sources: Path, cutoff: date) -> None:
                 print(f"  [ERROR] {f.name}: {exc}")
 
 
+def _zero_out_accounts(cutoff: date) -> None:
+    """给币种混算等余额无意义的账户补一笔 adjustment 清零。"""
+    from app.core.seed import ZERO_OUT_ACCOUNTS
+    from app.models import Transaction
+
+    if not ZERO_OUT_ACCOUNTS:
+        return
+    with next(get_session()) as session:
+        balances = compute_all_balances(session)
+        for name in ZERO_OUT_ACCOUNTS:
+            acc = session.scalars(select(Account).where(Account.name == name)).first()
+            if acc is None:
+                continue
+            bal = balances.get(acc.id, Decimal("0"))
+            if bal == 0:
+                continue
+            session.add(
+                Transaction(
+                    type="adjustment",
+                    occurred_at=datetime(cutoff.year, cutoff.month, cutoff.day),
+                    amount=-bal,
+                    account_id=acc.id,
+                    note="清零：币种混算历史余额无意义",
+                    source_channel="manual",
+                    source_order_id=f"zero_out_{acc.id}",
+                    status="normal",
+                )
+            )
+        session.commit()
+        print(f"\n已清零账户：{ZERO_OUT_ACCOUNTS}")
+
+
 def _hide_accounts() -> None:
     from app.core.seed import HIDDEN_ACCOUNTS
 
@@ -216,6 +248,7 @@ def main() -> None:
 
     _run_suishouji(cutoff)
     _import_bills(sources, cutoff)
+    _zero_out_accounts(cutoff)
     _hide_accounts()
     _reconcile()
     print("\n✓ 重建完成")

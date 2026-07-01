@@ -898,13 +898,16 @@ class _ImportRunner:
         return matched_id, reason, existing.from_account_id
 
     def _handle_securities_transfer(self, row: ParsedRow) -> None:
-        """银证转账：储蓄卡 ↔ 证券账户（第三方存管）。
+        """银证转账：储蓄卡 ↔ 华宝证券（第三方存管）。
 
-        direction=='expense' → 储蓄卡转出到证券账户
-        direction=='income'  → 证券账户转回储蓄卡
+        招行账单里银证转账的对手方为「华宝证券股份有限公司」（部分显示为本人姓名），
+        即用户的股票账户，故直接落到华宝证券，使"招行对→华宝对"闭环。
+
+        direction=='expense' → 储蓄卡转出到华宝证券
+        direction=='income'  → 华宝证券转回储蓄卡
         """
         savings, _ = self.resolver.resolve(row.payment_method)
-        securities = self.resolver.resolve_by_name("证券账户")
+        securities = self.resolver.resolve_by_name("华宝证券")
         from_acc = savings if row.direction == "expense" else securities
         to_acc = securities if row.direction == "expense" else savings
 
