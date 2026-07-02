@@ -93,6 +93,20 @@ def _import_bills(sources: Path, cutoff: date) -> None:
                 print(f"  [ERROR] {f.name}: {exc}")
 
 
+def _seed_category_rules() -> None:
+    """在随手记导入后（类目层级已建）载入关键词归类规则。
+
+    init_db 时类目层级尚不存在（行/吃/住… 由随手记导入创建），规则的 target 路径
+    解析不到、会全部跳过；须在此重新载入，后续账单导入才能按关键词自动归类。
+    """
+    from app.core.seed import seed_category_rules
+
+    with next(get_session()) as session:
+        n = seed_category_rules(session)
+        session.commit()
+        print(f"\n关键词归类规则已载入：{n} 条")
+
+
 def _zero_out_accounts(cutoff: date) -> None:
     """给币种混算等余额无意义的账户补一笔 adjustment 清零。"""
     from app.core.seed import ZERO_OUT_ACCOUNTS
@@ -248,6 +262,7 @@ def main() -> None:
         sys.exit(r.returncode)
 
     _run_suishouji(cutoff)
+    _seed_category_rules()
     _import_bills(sources, cutoff)
     # 先应用人工修正（含删除广发手动合并条目），再对平清零，否则广发对不平
     from scripts.apply_manual_fixes import apply_manual_fixes
