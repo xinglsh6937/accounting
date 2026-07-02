@@ -167,6 +167,40 @@ def test_proxy_payment_is_expense_and_enriched_by_bank_statement() -> None:
     assert len(session.scalars(select(Transaction).where(Transaction.type == "expense")).all()) == 1
 
 
+def test_refund_without_order_link_matches_by_account_amount() -> None:
+    """微信退款单号无"原单_序号"结构，订单号关联不到时，按账户+金额兜底冲减原支出，
+    而不是记成虚增的"未匹配退款"收入。"""
+    session = _session()
+    _seed_minimum(session)
+    agri = session.scalars(select(Account).where(Account.name == "农行精粹白")).one()
+
+    orig = ParsedRow(
+        row_index=0, occurred_at=datetime(2026, 3, 10, 0, 0, 0),
+        amount=Decimal("88.00"), direction="expense",
+        counter_party="某商户", product_desc="消费",
+        payment_method="农行精粹白", source_order_id="wx-a", raw={},
+    )
+    refund = ParsedRow(
+        row_index=1, occurred_at=datetime(2026, 3, 13, 0, 0, 0),
+        amount=Decimal("88.00"), direction="income",
+        counter_party="某商户", product_desc="退款",
+        payment_method="农行精粹白", source_status="退款成功",
+        source_order_id="wx-b",  # 无 _ 结构，无法提取原单号
+        raw={},
+    )
+    parse = ParseResult(channel="wechat", period_start=date(2026, 3, 1),
+                        period_end=date(2026, 3, 31), rows=[orig, refund])
+    res = _ImportRunner(session, "wechat", "wx.xlsx", parse).run()
+
+    assert res.refund_merged == 1
+    assert res.unmatched_refund == 0
+    exp = session.scalars(
+        select(Transaction).where(Transaction.type == "expense")
+    ).one()
+    assert exp.refunded_amount == Decimal("88.00")
+    assert exp.status == "fully_refunded"
+
+
 def test_refund_matches_original_even_when_deduped_to_bank_row() -> None:
     """先导银行账单、后导支付宝：支付宝原始消费被去重到银行行上，
     支付宝退款仍应通过 raw_imports 追回原交易并冲减，不产生虚增收入。"""

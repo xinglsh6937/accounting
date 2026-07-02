@@ -696,26 +696,52 @@ class _ImportRunner:
                 note=DAIFU_NOTE,
             )
 
+    def _apply_refund_to(self, original: Transaction, row: ParsedRow, reason: str) -> None:
+        new_refunded = min(original.amount, original.refunded_amount + row.amount)
+        original.refunded_amount = new_refunded
+        original.status = (
+            "fully_refunded" if new_refunded >= original.amount
+            else "partial_refunded" if new_refunded > Decimal("0")
+            else "normal"
+        )
+        self._add_raw(row, action="merged_as_refund", linked_id=original.id)
+        self.result.refund_merged += 1  # type: ignore[union-attr]
+        if self.collect_preview:
+            self._push_preview(row, "refund_merged", reason=reason)
+
+    def _find_expense_to_refund(
+        self, account_id: int, amount: Decimal, refund_dt: datetime
+    ) -> Transaction | None:
+        """按账户+金额兜底找可冲减的原支出：同账户、同额、尚未退款、发生在退款之前，
+        取最近的一笔。用于订单号无法关联的退款（如微信退款单号无原单结构）。"""
+        return self.session.scalars(
+            select(Transaction)
+            .where(
+                Transaction.account_id == account_id,
+                Transaction.type == "expense",
+                Transaction.amount == amount,
+                Transaction.refunded_amount == Decimal("0"),
+                Transaction.occurred_at <= refund_dt,
+            )
+            .order_by(Transaction.occurred_at.desc())
+        ).first()
+
     def _handle_refund(self, row: ParsedRow) -> None:
         original_id = extract_original_order_id(row.source_order_id)
         original = find_original_transaction(self.session, self.channel, original_id)
         if original is not None and original.type == "expense":
-            new_refunded = min(
-                original.amount, original.refunded_amount + row.amount
-            )
-            original.refunded_amount = new_refunded
-            original.status = (
-                "fully_refunded" if new_refunded >= original.amount
-                else "partial_refunded" if new_refunded > Decimal("0")
-                else "normal"
-            )
-            self._add_raw(row, action="merged_as_refund", linked_id=original.id)
-            self.result.refund_merged += 1  # type: ignore[union-attr]
-            if self.collect_preview:
-                self._push_preview(row, "refund_merged", reason="matched")
+            self._apply_refund_to(original, row, "matched")
             return
 
         account, _ = self.resolver.resolve(row.payment_method)
+
+        # 订单号关联不到（如微信退款）→ 按账户+金额兜底冲减对应原支出
+        by_account = self._find_expense_to_refund(
+            account.id, row.amount, row.occurred_at
+        )
+        if by_account is not None:
+            self._apply_refund_to(by_account, row, "按账户金额匹配原支出")
+            return
 
         # 未匹配退款也走账户指纹去重（之前可能已被其它渠道记为收入）
         dedup = self._try_account_dedup(row, "income", account.id)
