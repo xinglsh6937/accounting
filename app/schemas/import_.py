@@ -59,6 +59,8 @@ class PreviewRowOut(BaseModel):
     row_index: int
     action: str
     reason: str | None = None
+    change_kind: str | None = None
+    linked_transaction_id: int | None = None
     tx_type: str | None = None
     occurred_at: str
     amount: str
@@ -90,6 +92,7 @@ class PreviewResultOut(BaseModel):
     will_filter: int
     will_refund_merge: int
     will_unmatched_refund: int
+    will_change: int = 0
     new_accounts: list[str]
     rows: list[PreviewRowOut]
 

@@ -72,11 +72,14 @@ def list_transactions(
     start_date: date | None = None,
     end_date: date | None = None,
     keyword: str | None = None,
+    daifu: bool | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> TransactionList:
-    """交易分页列表，支持多条件筛选。"""
+    """交易分页列表，支持多条件筛选。daifu=true 仅看带"亲友代付"标记的代付支出。"""
     conditions = []
+    if daifu:
+        conditions.append(Transaction.note == "亲友代付")
     if account_id is not None:
         conditions.append(
             or_(

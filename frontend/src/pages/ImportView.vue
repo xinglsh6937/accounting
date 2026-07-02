@@ -10,6 +10,9 @@ interface PreviewRow {
   row_index: number
   action: string       // create | deduplicated | filtered | refund_merged | unmatched_refund
   reason: string | null
+  // 对既有数据的变更类型：enriched|tagged|refund|dedup_leg|dedup
+  change_kind: string | null
+  linked_transaction_id: number | null
   tx_type: string | null
   occurred_at: string
   amount: string
@@ -45,6 +48,7 @@ interface PreviewResult {
   will_filter: number
   will_refund_merge: number
   will_unmatched_refund: number
+  will_change: number
   new_accounts: string[]
   rows: PreviewRow[]
 }
@@ -123,11 +127,40 @@ const refundRows = computed(() =>
     (r) => r.action === 'refund_merged' || r.action === 'unmatched_refund',
   ),
 )
-const skipRows = computed(() =>
+// 变更/补充：二次上传时对既有数据做了补详情/标记代付/识别转出腿的行
+const CHANGE_KINDS = ['enriched', 'tagged', 'dedup_leg']
+const changeRows = computed(() =>
   (preview.value?.rows ?? []).filter(
-    (r) => r.action === 'deduplicated' || r.action === 'filtered',
+    (r) => r.action === 'deduplicated' && CHANGE_KINDS.includes(r.change_kind ?? ''),
   ),
 )
+// 纯去重（无变更）+ 过滤
+const skipRows = computed(() =>
+  (preview.value?.rows ?? []).filter(
+    (r) =>
+      r.action === 'filtered' ||
+      (r.action === 'deduplicated' && !CHANGE_KINDS.includes(r.change_kind ?? '')),
+  ),
+)
+
+const CHANGE_META: Record<string, { label: string; tag: string; desc: string }> = {
+  enriched: { label: '补充商户详情', tag: 'success', desc: '银行账单为已记的代付/渠道支出补上真实商户与摘要' },
+  tagged: { label: '补打代付标记', tag: 'warning', desc: '给已存在的银行支出补打「亲友代付」标记（保留其原类目）' },
+  dedup_leg: { label: '识别为转出腿', tag: 'info', desc: '这笔银行支出是某笔已记转账/还款的转出腿，去重避免双计' },
+  refund: { label: '退款冲减', tag: 'success', desc: '冲减原支出的已退金额' },
+}
+function changeMeta(kind: string | null) {
+  return CHANGE_META[kind ?? ''] ?? { label: '变更', tag: 'info', desc: '' }
+}
+
+const confirmLabel = computed(() => {
+  const created = createRows.value.length + transferRows.value.length
+  const parts: string[] = []
+  if (created) parts.push(`${created} 笔新增`)
+  if (changeRows.value.length) parts.push(`${changeRows.value.length} 项变更`)
+  if (refundRows.value.length) parts.push(`${refundRows.value.length} 笔退款`)
+  return parts.length ? `确认导入（${parts.join(' · ')}）` : '确认导入'
+})
 const uncatRows = computed(() =>
   createRows.value.filter(
     (r) =>
@@ -184,6 +217,7 @@ async function onUploadSuccess(resp: PreviewResult) {
   previewTab.value =
     resp.new_accounts.length > 0 ? 'accounts' :
     resp.will_create > 0 ? 'create' :
+    (resp.will_change ?? 0) > 0 ? 'change' :
     resp.will_refund_merge + resp.will_unmatched_refund > 0 ? 'refund' :
     'skip'
   await loadDropdowns()
@@ -456,9 +490,10 @@ async function revert(batch: Batch) {
             <span class="period">{{ preview.period_start }} ~ {{ preview.period_end }}</span>
           </div>
           <div class="summary-stats">
-            <span class="stat-chip create">新增 {{ preview.will_create }}</span>
-            <span class="stat-chip refund">退款 {{ preview.will_refund_merge + preview.will_unmatched_refund }}</span>
-            <span class="stat-chip skip">跳过 {{ preview.will_deduplicate + preview.will_filter }}</span>
+            <span class="stat-chip create">新增 {{ createRows.length + transferRows.length }}</span>
+            <span v-if="changeRows.length" class="stat-chip change">变更 {{ changeRows.length }}</span>
+            <span v-if="refundRows.length" class="stat-chip refund">退款 {{ refundRows.length }}</span>
+            <span class="stat-chip skip">跳过 {{ skipRows.length }}</span>
           </div>
           <div class="summary-actions">
             <el-button size="small" @click="cancelPreview">取消</el-button>
@@ -567,6 +602,57 @@ async function revert(batch: Batch) {
                 >
                   <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
                 </el-select>
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-tab-pane>
+
+        <!-- Tab：变更/补充（对既有数据的修改） -->
+        <el-tab-pane :label="`变更/补充 (${changeRows.length})`" name="change">
+          <el-alert
+            type="info"
+            :closable="false"
+            class="new-acc-tip"
+            style="margin-bottom: 12px"
+          >
+            <template #default>
+              这些行<strong>未新增交易</strong>，而是对已存在的交易做了修改——常见于同一笔消费
+              先后从「支付宝 / 微信」和「银行账单」各上传一次。第二次上传在这里体现为对第一次
+              数据的<strong>变更点</strong>（补详情 / 标记代付 / 识别转出腿）。
+            </template>
+          </el-alert>
+          <div v-if="changeRows.length === 0" class="new-acc-empty">
+            本次上传未对既有数据产生变更（说明此前的渠道/银行数据已完整）。
+          </div>
+          <el-table v-else :data="changeRows" size="small" stripe max-height="540">
+            <el-table-column prop="occurred_at" label="日期" width="100" />
+            <el-table-column label="变更类型" width="130">
+              <template #default="{ row }">
+                <el-tooltip :content="changeMeta(row.change_kind).desc" placement="top">
+                  <el-tag :type="changeMeta(row.change_kind).tag" size="small" effect="light">
+                    {{ changeMeta(row.change_kind).label }}
+                  </el-tag>
+                </el-tooltip>
+              </template>
+            </el-table-column>
+            <el-table-column label="交易方 / 商品" min-width="180">
+              <template #default="{ row }">{{ row.counter_party || row.product_desc || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="金额" width="100" align="right">
+              <template #default="{ row }">¥{{ row.amount }}</template>
+            </el-table-column>
+            <el-table-column label="影响账户" width="140">
+              <template #default="{ row }">{{ row.account_name || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="关联交易" width="90" align="center">
+              <template #default="{ row }">
+                <span v-if="row.linked_transaction_id" class="linked-id">#{{ row.linked_transaction_id }}</span>
+                <span v-else class="hint-inline">—</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="变更说明" min-width="200">
+              <template #default="{ row }">
+                <span class="change-reason">{{ row.reason || '—' }}</span>
               </template>
             </el-table-column>
           </el-table>
@@ -719,7 +805,7 @@ async function revert(batch: Batch) {
       <div class="preview-footer">
         <el-button @click="cancelPreview">取消，重新上传</el-button>
         <el-button type="primary" :loading="confirming" @click="confirmImport">
-          确认导入 {{ preview.will_create }} 笔新增
+          {{ confirmLabel }}
         </el-button>
       </div>
     </template>
@@ -813,8 +899,18 @@ async function revert(batch: Batch) {
   font-weight: 500;
 }
 .stat-chip.create { background: #ecf5ff; color: #409eff; }
+.stat-chip.change { background: #f0f5ff; color: #7c3aed; }
 .stat-chip.refund { background: #fdf6ec; color: #e6a23c; }
 .stat-chip.skip   { background: #f4f4f5; color: #909399; }
+.linked-id {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+.change-reason {
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
 .summary-actions {
   display: flex;
   gap: 8px;

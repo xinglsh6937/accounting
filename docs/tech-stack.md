@@ -264,12 +264,12 @@ uv run pytest tests/test_parsers/ -v    # 只跑解析器测试
 - `pyproject.toml` + `uv sync`（Python 3.12）
 - FastAPI 启动 + `/health`
 - Alembic 初始化 + 第一份迁移（8 张表）
-- Seed：系统类目（11+3+3）+ "代付（老婆）"虚拟账户
+- Seed：系统类目 + 账户别名（注：早期的"代付（老婆）"虚拟账户已废弃，代付现为支出+备注标记）
 - 一个 `scripts/init_db.py` 跑通整套初始化
 
 ### M1 · 支付宝端到端纵切（主要里程碑）
 - Alipay parser → ParsedRow
-- 导入 API：upload csv → parse → dedup → 退款合并 → 代付 transfer → 关键词规则归类
+- 导入 API：upload csv → parse → dedup → 退款合并 → 代付（支出+标记）→ 关键词规则归类
 - 账户/类目/交易 GET / PUT API + 余额计算
 - 最简前端：上传页 / 流水页 / 账户余额卡片
 - 走通后，"我能上传支付宝账单、看流水、看账户余额" = MVP 达成

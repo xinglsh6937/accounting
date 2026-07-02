@@ -20,7 +20,6 @@ def _seed_minimum(session):
         [
             Category(name="未分类", applies_to="both", is_system=True),
             Category(name="未匹配退款（待复核）", applies_to="income", is_system=True),
-            Category(name="代付（老婆）", applies_to="expense", is_system=True),
             Account(
                 name="招商银行",
                 account_type="asset",
@@ -127,15 +126,20 @@ def test_proxy_payment_is_expense_and_enriched_by_bank_statement() -> None:
                       period_end=date(2026, 3, 31), rows=[proxy_row])
     _ImportRunner(session, "alipay", "ali.csv", ali).run()
 
+    unclassified = session.scalars(
+        select(Category).where(Category.name == "未分类")
+    ).one()
     daifu = session.scalars(
         select(Transaction).where(Transaction.note == "亲友代付")
     ).one()
     assert daifu.type == "expense"
     assert daifu.account_id == agri.id
-    daifu_cat = session.scalars(
+    # 方案 B：代付不占类目——"老婆/亲友银行卡"无规则命中 → 落未分类（正常归类）
+    assert daifu.category_id == unclassified.id
+    # 代付已不是一个类目
+    assert session.scalars(
         select(Category).where(Category.name == "代付（老婆）")
-    ).one()
-    assert daifu.category_id == daifu_cat.id
+    ).first() is None
     # 无代付资产账户
     assert session.scalars(
         select(Account).where(Account.sub_type == "proxy_payment")
@@ -161,8 +165,8 @@ def test_proxy_payment_is_expense_and_enriched_by_bank_statement() -> None:
     assert res.deduplicated == 1
     enriched = session.get(Transaction, daifu.id)
     assert "波司登" in enriched.counter_party  # 补上了真实商户
-    assert enriched.note == "亲友代付"          # 仍是代付
-    assert enriched.category_id == daifu_cat.id
+    assert enriched.note == "亲友代付"          # 仍带代付标记
+    assert enriched.category_id == unclassified.id  # 商户无规则命中 → 仍未分类
     # 全表只有这一笔支出（没有因未匹配而重复新建）
     assert len(session.scalars(select(Transaction).where(Transaction.type == "expense")).all()) == 1
 
@@ -252,9 +256,6 @@ def test_proxy_dedups_and_tags_when_bank_row_imported_first() -> None:
     session = _session()
     _seed_minimum(session)
     agri = session.scalars(select(Account).where(Account.name == "农行精粹白")).one()
-    daifu_cat = session.scalars(
-        select(Category).where(Category.name == "代付（老婆）")
-    ).one()
 
     bank = Transaction(
         type="expense",
@@ -284,11 +285,11 @@ def test_proxy_dedups_and_tags_when_bank_row_imported_first() -> None:
 
     assert res.created == 0
     assert res.deduplicated == 1
-    # 只有银行那一笔，且被标成代付
+    # 只有银行那一笔，被补打代付标记，且保留它原有类目（本例银行行无类目）
     exps = session.scalars(select(Transaction).where(Transaction.type == "expense")).all()
     assert len(exps) == 1
     assert exps[0].note == "亲友代付"
-    assert exps[0].category_id == daifu_cat.id
+    assert exps[0].category_id is None
 
 
 def test_unknown_source_repayment_matches_saving_card_outflow() -> None:

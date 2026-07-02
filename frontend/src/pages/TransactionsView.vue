@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
+
+const route = useRoute()
 
 interface Txn {
   id: number
@@ -59,7 +62,8 @@ const filters = ref<{
   project_id: number | undefined
   keyword: string
   dates: [string, string] | null
-}>({ account_id: undefined, category_id: undefined, type: undefined, project_id: undefined, keyword: '', dates: null })
+  daifu: boolean
+}>({ account_id: undefined, category_id: undefined, type: undefined, project_id: undefined, keyword: '', dates: null, daifu: false })
 
 const page = ref(1)
 const pageSize = 50
@@ -221,6 +225,7 @@ async function loadTxns() {
     if (filters.value.type) params.type = filters.value.type
     if (filters.value.project_id) params.project_id = filters.value.project_id
     if (filters.value.keyword) params.keyword = filters.value.keyword
+    if (filters.value.daifu) params.daifu = true
     if (filters.value.dates) {
       params.start_date = filters.value.dates[0]
       params.end_date = filters.value.dates[1]
@@ -239,6 +244,21 @@ function search() {
   page.value = 1
   loadTxns()
 }
+
+function resetFilters() {
+  filters.value = {
+    account_id: undefined, category_id: undefined, type: undefined,
+    project_id: undefined, keyword: '', dates: null, daifu: false,
+  }
+  page.value = 1
+  loadTxns()
+}
+
+const hasActiveFilter = computed(() =>
+  !!(filters.value.account_id || filters.value.category_id || filters.value.type ||
+    filters.value.project_id || filters.value.keyword || filters.value.dates ||
+    filters.value.daifu),
+)
 
 function onPageChange(p: number) {
   page.value = p
@@ -300,6 +320,7 @@ async function runReapplyRules() {
 }
 
 onMounted(async () => {
+  if (route.query.daifu) filters.value.daifu = true
   await loadMeta()
   await loadTxns()
 })
@@ -307,53 +328,56 @@ onMounted(async () => {
 
 <template>
   <div class="page">
-    <h2>交易流水</h2>
+    <div class="page-head">
+      <div>
+        <h2 class="ph-title">交易流水</h2>
+        <div class="ph-sub">共 {{ total.toLocaleString() }} 笔 · 双击行可编辑</div>
+      </div>
+      <div class="ph-actions">
+        <el-button @click="runReapplyRules">按规则归类未分类</el-button>
+        <el-button @click="runAi">AI 归类未分类</el-button>
+      </div>
+    </div>
 
-    <el-card shadow="never" class="filter-bar">
-      <el-form inline>
-        <el-form-item label="账户">
-          <el-select v-model="filters.account_id" clearable placeholder="全部" style="width: 160px">
-            <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="类型">
-          <el-select v-model="filters.type" clearable placeholder="全部" style="width: 100px">
-            <el-option label="支出" value="expense" />
-            <el-option label="收入" value="income" />
-            <el-option label="转账" value="transfer" />
-            <el-option label="调整" value="adjustment" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="类目">
-          <el-select v-model="filters.category_id" clearable placeholder="全部" filterable style="width: 160px">
-            <el-option v-for="opt in categoryOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="项目">
-          <el-select v-model="filters.project_id" clearable placeholder="全部" style="width: 130px">
-            <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="日期">
-          <el-date-picker
-            v-model="filters.dates"
-            type="daterange"
-            value-format="YYYY-MM-DD"
-            start-placeholder="开始"
-            end-placeholder="结束"
-            style="width: 240px"
-          />
-        </el-form-item>
-        <el-form-item label="关键词">
-          <el-input v-model="filters.keyword" placeholder="商户 / 商品" clearable style="width: 140px" />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="search">查询</el-button>
-          <el-button @click="runReapplyRules">按规则归类未分类</el-button>
-          <el-button @click="runAi">AI 归类未分类</el-button>
-        </el-form-item>
-      </el-form>
-    </el-card>
+    <div class="filter-bar">
+      <el-select v-model="filters.type" clearable placeholder="类型" class="f-item" style="width: 108px">
+        <el-option label="支出" value="expense" />
+        <el-option label="收入" value="income" />
+        <el-option label="转账" value="transfer" />
+        <el-option label="调整" value="adjustment" />
+      </el-select>
+      <el-select v-model="filters.account_id" clearable filterable placeholder="账户" class="f-item" style="width: 160px">
+        <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
+      </el-select>
+      <el-select v-model="filters.category_id" clearable filterable placeholder="类目" class="f-item" style="width: 170px">
+        <el-option v-for="opt in categoryOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
+      </el-select>
+      <el-select v-model="filters.project_id" clearable placeholder="项目" class="f-item" style="width: 130px">
+        <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+      </el-select>
+      <el-date-picker
+        v-model="filters.dates"
+        type="daterange"
+        value-format="YYYY-MM-DD"
+        start-placeholder="开始"
+        end-placeholder="结束"
+        class="f-item"
+        style="width: 230px"
+        unlink-panels
+      />
+      <el-input
+        v-model="filters.keyword"
+        placeholder="搜索商户 / 商品"
+        clearable
+        class="f-item f-grow"
+        @keyup.enter="search"
+      />
+      <el-checkbox v-model="filters.daifu" class="f-daifu" @change="search">仅代付</el-checkbox>
+      <div class="f-actions">
+        <el-button type="primary" @click="search">查询</el-button>
+        <el-button v-if="hasActiveFilter" text @click="resetFilters">重置</el-button>
+      </div>
+    </div>
 
     <!-- Batch actions bar -->
     <div v-if="selectedIds.length" class="batch-bar">
@@ -391,7 +415,17 @@ onMounted(async () => {
           </template>
         </el-table-column>
         <el-table-column label="商户" min-width="140">
-          <template #default="{ row }">{{ row.counter_party || '-' }}</template>
+          <template #default="{ row }">
+            {{ row.counter_party || '-' }}
+            <el-tag
+              v-if="row.note === '亲友代付'"
+              size="small"
+              type="warning"
+              effect="light"
+              disable-transitions
+              class="daifu-tag"
+            >代付</el-tag>
+          </template>
         </el-table-column>
         <el-table-column label="商品说明" min-width="180">
           <template #default="{ row }">
@@ -548,10 +582,23 @@ onMounted(async () => {
   margin: 0 auto;
 }
 .filter-bar {
-  margin-bottom: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
 }
-.filter-bar .el-form-item {
-  margin-bottom: 0;
+.f-grow { flex: 1; min-width: 160px; }
+.f-daifu { margin: 0 4px; }
+.daifu-tag { margin-left: 6px; }
+.f-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
 }
 .batch-bar {
   display: flex;

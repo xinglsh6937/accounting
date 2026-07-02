@@ -37,8 +37,9 @@ _EFFECTIVE_ACTIONS = ("created", "merged_as_refund", "unmatched_refund")
 # 按 ±N 天窗口配对收款侧，避免同一笔还款既留待确认又双计。
 _REPAYMENT_DATE_WINDOW = 3
 
-# 代付（老婆）：亲友代付记为付款卡上的支出（不计资产），归入此类目、备注此标记。
-DAIFU_CATEGORY_NAME = "代付（老婆）"
+# 代付（老婆）：亲友代付记为付款卡上的支出（不计资产）。
+# 不再单独归到"代付"类目——按真实商户走正常归类；仅用下面这个备注作为"代付标记"，
+# 供筛选/汇总"我替老婆付了多少"。（方案 B：代付是标记，不是类目）
 DAIFU_NOTE = "亲友代付"
 
 
@@ -93,6 +94,14 @@ class PreviewRow:
     row_index: int
     action: str          # create | deduplicated | filtered | refund_merged | unmatched_refund
     reason: str | None
+    # 本行对既有数据造成的“变更类型”（仅二次导入去重/退款时有意义）：
+    #   enriched  = 给既有代付支出补商户/摘要详情
+    #   tagged    = 把既有银行支出标记为“代付（老婆）”
+    #   refund    = 冲减既有支出（退款）
+    #   dedup_leg = 识别为既有转账的转出腿
+    #   dedup     = 纯重复，既有数据无变化
+    change_kind: str | None
+    linked_transaction_id: int | None
     tx_type: str | None  # expense | income | transfer
     occurred_at: str     # ISO date
     amount: str
@@ -128,6 +137,7 @@ class PreviewResult:
     will_filter: int
     will_refund_merge: int
     will_unmatched_refund: int
+    will_change: int          # 对既有数据产生补充/标记/退款冲减等变更的行数
     new_accounts: list[str]
     rows: list[PreviewRow]
 
@@ -242,6 +252,11 @@ def preview_file(
         will_refund_merge=sum(1 for r in preview_rows if r.action == "refund_merged"),
         will_unmatched_refund=sum(
             1 for r in preview_rows if r.action == "unmatched_refund"
+        ),
+        will_change=sum(
+            1 for r in preview_rows
+            if (r.change_kind and r.change_kind != "dedup")
+            or r.action == "refund_merged"
         ),
         new_accounts=[a.name for a in runner.resolver.created_accounts],
         rows=preview_rows,
@@ -485,12 +500,9 @@ class _ImportRunner:
             a.id: a.name for a in session.scalars(select(Account)).all()
         }
 
-        # 代付（老婆）类目 id + 现有代付支出索引：
-        # 亲友代付记录（来自微信/支付宝）无商户详情，银行账单行有；导入银行账单时
-        # 按 (账户, 金额) ±窗口匹配已有代付支出，把商户/摘要补写进去（见 _handle_normal）。
-        self._daifu_category_id: int | None = self.session.scalar(
-            select(Category.id).where(Category.name == DAIFU_CATEGORY_NAME)
-        )
+        # 现有代付支出索引（按备注标记，不依赖类目）：
+        # 亲友代付记录（来自微信/支付宝）商户可能较简略，银行账单行有更全的商户；导入银行
+        # 账单时按 (账户, 金额) ±窗口匹配已有代付支出，把商户/摘要补写进去（见 _handle_normal）。
         self._daifu_index: dict[tuple[int, str], list[int]] = defaultdict(list)
         for txn in session.scalars(
             select(Transaction).where(
@@ -650,8 +662,9 @@ class _ImportRunner:
         self._handle_normal(row)
 
     def _handle_proxy(self, row: ParsedRow) -> None:
-        """亲友代付（我帮老婆付）：记为付款卡上的支出，归"代付（老婆）"类目，
-        不再转入代付资产账户（代付是支出、不是我的资产）。商户详情后续由银行账单补。
+        """亲友代付（我帮老婆付）：记为付款卡上的支出，按真实商户正常归类，
+        并打上"亲友代付"备注作为代付标记（不再单独占一个类目）。
+        不转入代付资产账户（代付是支出、不是我的资产）。商户详情后续可由银行账单补。
 
         退款走标准退款关联，冲减对应的代付支出。
         """
@@ -662,27 +675,30 @@ class _ImportRunner:
         account, _ = self.resolver.resolve(row.payment_method)
 
         # 若银行账单已先记了这笔（同账户同额，精确同日或 ±窗口），说明是同一笔消费的
-        # 银行侧记账——把它标成"代付（老婆）"支出即可，不重复新建（否则导入顺序反了会双计）。
+        # 银行侧记账——只补打"代付标记"即可（保留它已有的正常归类），不重复新建。
         existing = self._pop_expense_for_proxy(
             account.id, row.occurred_at.date(), _amount_key(row.amount)
         )
         if existing is not None:
-            existing.category_id = self._daifu_category_id
             existing.note = DAIFU_NOTE
             self._add_raw(row, action="deduplicated", linked_id=existing.id,
-                          reason="银行账单已记，标记为代付（老婆）")
+                          reason="银行账单已记，补打代付标记")
             self.result.deduplicated += 1  # type: ignore[union-attr]
             if self.collect_preview:
                 self._push_preview(
-                    row, "deduplicated", reason="标记为代付（老婆）",
+                    row, "deduplicated", reason="补打代付标记",
+                    change_kind="tagged", linked_transaction_id=existing.id,
                     account_id=account.id, tx_type="expense", note=DAIFU_NOTE,
                 )
             return
 
+        category_id, _ = self.categorizer.categorize(
+            row.counter_party, row.product_desc
+        )
         txn = self._new_transaction(
             row, type_="expense",
             account_id=account.id,
-            category_id=self._daifu_category_id,
+            category_id=category_id,
             note=DAIFU_NOTE,
         )
         if account.id is not None:
@@ -692,7 +708,7 @@ class _ImportRunner:
         if self.collect_preview:
             self._push_preview(
                 row, "create", tx_type="expense",
-                account_id=account.id, category_id=self._daifu_category_id,
+                account_id=account.id, category_id=category_id,
                 note=DAIFU_NOTE,
             )
 
@@ -707,7 +723,10 @@ class _ImportRunner:
         self._add_raw(row, action="merged_as_refund", linked_id=original.id)
         self.result.refund_merged += 1  # type: ignore[union-attr]
         if self.collect_preview:
-            self._push_preview(row, "refund_merged", reason=reason)
+            self._push_preview(
+                row, "refund_merged", reason=reason,
+                change_kind="refund", linked_transaction_id=original.id,
+            )
 
     def _find_expense_to_refund(
         self, account_id: int, amount: Decimal, refund_dt: datetime
@@ -956,13 +975,19 @@ class _ImportRunner:
         return best
 
     def _enrich_daifu(self, existing: Transaction, row: ParsedRow) -> None:
-        """用银行账单行的商户/摘要补充代付支出（代付记录本身无商户详情）。
-        保留其"代付（老婆）"类目与备注，仅补商户信息。
+        """用银行账单行的商户/摘要补充代付支出。保留"亲友代付"标记备注；
+        商户变清晰后重跑一次归类，命中规则则升级类目（不会把已有好类目冲成未分类）。
         同步从两个索引移除该笔，避免被第二条银行行重复配对。"""
         if row.counter_party:
             existing.counter_party = row.counter_party
         if row.product_desc:
             existing.product_desc = row.product_desc
+        # 商户已更完整 → 再归类一次，只有命中规则才覆盖（提升代付笔的归类率）
+        cat_id, src = self.categorizer.categorize(
+            existing.counter_party, existing.product_desc
+        )
+        if src.startswith("rule"):
+            existing.category_id = cat_id
         amount_str = _amount_key(existing.amount)
         dbucket = self._daifu_index.get((existing.account_id, amount_str))
         if dbucket and existing.id in dbucket:
@@ -1201,6 +1226,7 @@ class _ImportRunner:
         if dedup is not None:
             linked_id, reason = dedup
             existing = self.session.get(Transaction, linked_id)
+            change_kind = "dedup"
             # 若匹到的是"代付支出"（来自微信/支付宝、无商户详情），用银行账单行的
             # 商户/摘要补上——两份数据互补：代付出处 + 银行商户详情。
             if (
@@ -1210,11 +1236,13 @@ class _ImportRunner:
             ):
                 self._enrich_daifu(existing, row)
                 reason = f"补详情到代付支出：{row.counter_party or ''} ¥{row.amount}"
+                change_kind = "enriched"
             self._add_raw(row, action="deduplicated", linked_id=linked_id, reason=reason)
             self.result.deduplicated += 1  # type: ignore[union-attr]
             if self.collect_preview:
                 self._push_preview(
                     row, "deduplicated", reason=reason,
+                    change_kind=change_kind, linked_transaction_id=linked_id,
                     account_id=account.id, tx_type=row.direction,
                 )
             return
@@ -1237,6 +1265,7 @@ class _ImportRunner:
                 if self.collect_preview:
                     self._push_preview(
                         row, "deduplicated", reason=reason,
+                        change_kind="dedup_leg", linked_transaction_id=matched_id,
                         account_id=account.id, tx_type=row.direction,
                     )
                 return
@@ -1254,6 +1283,7 @@ class _ImportRunner:
                 if self.collect_preview:
                     self._push_preview(
                         row, "deduplicated", reason=reason,
+                        change_kind="enriched", linked_transaction_id=daifu.id,
                         account_id=account.id, tx_type=row.direction,
                     )
                 return
@@ -1285,6 +1315,8 @@ class _ImportRunner:
         action: str,
         *,
         reason: str | None = None,
+        change_kind: str | None = None,
+        linked_transaction_id: int | None = None,
         tx_type: str | None = None,
         account_id: int | None = None,
         from_account_id: int | None = None,
@@ -1298,6 +1330,8 @@ class _ImportRunner:
                 row_index=row.row_index,
                 action=action,
                 reason=reason,
+                change_kind=change_kind,
+                linked_transaction_id=linked_transaction_id,
                 tx_type=tx_type,
                 occurred_at=row.occurred_at.strftime("%Y-%m-%d"),
                 amount=str(row.amount),

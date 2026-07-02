@@ -76,6 +76,7 @@ async def upload_preview(
         will_filter=result.will_filter,
         will_refund_merge=result.will_refund_merge,
         will_unmatched_refund=result.will_unmatched_refund,
+        will_change=result.will_change,
         new_accounts=result.new_accounts,
         rows=rows_out,
     )
