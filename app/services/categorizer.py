@@ -96,7 +96,7 @@ class Categorizer:
 
 
 _CHANNEL_PREFIX_RE = re.compile(
-    r"^(支付宝|财付通|微信支付|京东支付)[,，\\-－:：、\\s]*"
+    r"^(支付宝|财付通|微信支付|京东支付)[,，\-－:：、\s]*"
 )
 
 
