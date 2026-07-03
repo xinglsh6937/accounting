@@ -73,6 +73,7 @@ def list_transactions(
     end_date: date | None = None,
     keyword: str | None = None,
     daifu: bool | None = None,
+    sort: str | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> TransactionList:
@@ -119,10 +120,15 @@ def list_transactions(
     total = session.scalar(
         select(func.count()).select_from(base.subquery())
     )
+    net_amount = Transaction.amount - Transaction.refunded_amount
+    if sort == "amount_asc":
+        order_by = [net_amount.asc(), Transaction.id.desc()]
+    elif sort == "amount_desc":
+        order_by = [net_amount.desc(), Transaction.id.desc()]
+    else:
+        order_by = [Transaction.occurred_at.desc(), Transaction.id.desc()]
     rows = session.scalars(
-        base.order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
-        .limit(limit)
-        .offset(offset)
+        base.order_by(*order_by).limit(limit).offset(offset)
     ).all()
 
     accounts, categories, projects = _name_maps(session)

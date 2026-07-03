@@ -282,8 +282,7 @@ onMounted(load)
 
 <style scoped>
 .page {
-  max-width: 1280px;
-  margin: 0 auto;
+  width: 100%;
 }
 .cards { margin-bottom: 16px; }
 .card-label {
@@ -296,13 +295,13 @@ onMounted(load)
   margin-top: 8px;
 }
 .card-value.rec { font-size: 16px; }
-.card-value.asset { color: var(--el-color-success); }
-.card-value.liability { color: var(--el-color-warning); }
+.card-value.asset { color: var(--pos); }
+.card-value.liability { color: var(--neg); }
 .rec-warn { background: var(--el-color-warning-light-9); }
-.ok { color: var(--el-color-success); font-weight: 600; }
-.warn { color: var(--el-color-danger); font-weight: 600; }
-.neg { color: var(--el-color-danger); }
-.pos { color: var(--el-color-success); }
+.ok { color: var(--pos); font-weight: 600; }
+.warn { color: var(--el-color-warning); font-weight: 600; }
+.neg { color: var(--neg); }
+.pos { color: var(--pos); }
 .muted { color: var(--el-text-color-placeholder); }
 .muted-sm {
   color: var(--el-text-color-placeholder);

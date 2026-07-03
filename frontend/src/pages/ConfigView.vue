@@ -790,8 +790,7 @@ onMounted(() => {
 
 <style scoped>
 .page {
-  max-width: 1100px;
-  margin: 0 auto;
+  width: 100%;
 }
 .tab-actions {
   margin-bottom: 12px;

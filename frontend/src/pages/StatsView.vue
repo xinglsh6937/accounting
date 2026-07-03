@@ -240,44 +240,128 @@ const donutOption = computed(() => ({
     },
   ],
 }))
-function drillInto(node: CatNode) {
-  if (!drillRoot.value && node.children.length) drillRoot.value = node
+// 下钻视图下点二级类目 → 跳流水；根视图下点有子类目的一级 → 下钻
+function onCatRowClick(node: CatNode) {
+  if (drillRoot.value) {
+    jumpToCategory(node.category_id)
+  } else if (node.children.length) {
+    drillRoot.value = node
+  } else {
+    jumpToCategory(node.category_id)
+  }
 }
 const barColor = (i: number) => PALETTE[i % PALETTE.length]
 
-// ─── Top 商户 ─────────────────────────────────────────────────────────────────
-const merchantOption = computed(() => {
-  const rows = [...merchants.value].reverse()
-  return {
-    color: [catType.value === 'expense' ? NEG : POS],
-    tooltip: {
-      trigger: 'axis', ...baseTooltip, axisPointer: { type: 'shadow' },
-      formatter: (ps: any[]) => {
-        const p = ps[0]
-        const m = merchants.value.find((x) => x.name === p.name)
-        return `${p.name}<br/>¥${money(p.value)} · ${m?.count ?? 0} 笔`
-      },
-    },
-    grid: { left: 8, right: 24, top: 8, bottom: 4, containLabel: true },
-    xAxis: {
-      type: 'value',
-      splitLine: { lineStyle: { color: GRID, type: 'dashed' } },
-      axisLabel: { ...AXIS_TEXT, formatter: (v: number) => compactMoney(v) },
-    },
-    yAxis: {
-      type: 'category',
-      data: rows.map((m) => (m.name.length > 10 ? m.name.slice(0, 10) + '…' : m.name)),
-      axisLine: { show: false }, axisTick: { show: false },
-      axisLabel: { ...AXIS_TEXT, fontSize: 12 },
-    },
-    series: [
-      {
-        type: 'bar', barMaxWidth: 15, itemStyle: { borderRadius: [0, 3, 3, 0] },
-        data: rows.map((m) => m.value),
-      },
-    ],
+// ─── 带筛选条件跳转到流水页 ────────────────────────────────────────────────────
+function periodQuery(): Record<string, string> {
+  const q: Record<string, string> = { type: catType.value }
+  if (breakdown.value) {
+    q.start = breakdown.value.period.start
+    q.end = breakdown.value.period.end
   }
+  return q
+}
+function jumpToCategory(categoryId: number | null) {
+  const q = periodQuery()
+  if (categoryId != null) q.category = String(categoryId)
+  router.push({ path: '/transactions', query: q })
+}
+function jumpToMerchant(name: string) {
+  router.push({ path: '/transactions', query: { ...periodQuery(), keyword: name } })
+}
+
+// ─── 二级支出分类排行（拍平所有二级类目，点击跳流水） ──────────────────────────
+interface LeafRow { id: number | null; name: string; value: number }
+const SYSTEM_CATS = new Set(['未分类', '未匹配退款（待复核）', '余额调整'])
+const leafRows = computed<LeafRow[]>(() => {
+  const rows: LeafRow[] = []
+  for (const root of breakdown.value?.roots ?? []) {
+    if (root.category_id == null) continue // 未分类根：无单一类目 id，跳过
+    if (SYSTEM_CATS.has(root.name)) continue // 系统类目不算真实二级分类
+    if (root.children.length) {
+      const childSum = root.children.reduce((s, c) => s + c.value, 0)
+      for (const c of root.children) {
+        rows.push({ id: c.category_id, name: `${root.name} / ${c.name}`, value: c.value })
+      }
+      const remainder = root.value - childSum
+      if (remainder > 0.005) {
+        rows.push({ id: root.category_id, name: `${root.name} / (未细分)`, value: remainder })
+      }
+    } else {
+      rows.push({ id: root.category_id, name: root.name, value: root.value })
+    }
+  }
+  return rows.sort((a, b) => b.value - a.value)
 })
+const LEAF_TOP = 20
+const leafTop = computed(() => leafRows.value.slice(0, LEAF_TOP))
+const leafBarOption = computed(() => ({
+  color: [catType.value === 'expense' ? NEG : POS],
+  tooltip: {
+    trigger: 'axis', ...baseTooltip, axisPointer: { type: 'shadow' },
+    formatter: (ps: any[]) => `${ps[0].name}<br/>¥${money(ps[0].value)}（点击查看流水）`,
+  },
+  grid: { left: 8, right: 60, top: 6, bottom: 4, containLabel: true },
+  xAxis: {
+    type: 'value',
+    splitLine: { lineStyle: { color: GRID, type: 'dashed' } },
+    axisLabel: { ...AXIS_TEXT, formatter: (v: number) => compactMoney(v) },
+  },
+  yAxis: {
+    type: 'category', inverse: true,
+    data: leafTop.value.map((r) => r.name),
+    axisLine: { show: false }, axisTick: { show: false },
+    axisLabel: { ...AXIS_TEXT, fontSize: 12 },
+  },
+  series: [
+    {
+      type: 'bar', barMaxWidth: 15, itemStyle: { borderRadius: [0, 3, 3, 0] },
+      data: leafTop.value.map((r) => r.value),
+      label: {
+        show: true, position: 'right', fontSize: 11, color: MUTED,
+        formatter: (p: any) => `¥${compactMoney(p.value)}`,
+      },
+    },
+  ],
+}))
+function onLeafClick(p: any) {
+  const r = leafTop.value[p.dataIndex]
+  if (r) jumpToCategory(r.id)
+}
+
+// ─── Top 商户 ─────────────────────────────────────────────────────────────────
+const merchantOption = computed(() => ({
+  color: [catType.value === 'expense' ? NEG : POS],
+  tooltip: {
+    trigger: 'axis', ...baseTooltip, axisPointer: { type: 'shadow' },
+    formatter: (ps: any[]) => {
+      const m = merchants.value[ps[0].dataIndex]
+      return `${ps[0].name}<br/>¥${money(ps[0].value)} · ${m?.count ?? 0} 笔（点击查看流水）`
+    },
+  },
+  grid: { left: 8, right: 24, top: 8, bottom: 4, containLabel: true },
+  xAxis: {
+    type: 'value',
+    splitLine: { lineStyle: { color: GRID, type: 'dashed' } },
+    axisLabel: { ...AXIS_TEXT, formatter: (v: number) => compactMoney(v) },
+  },
+  yAxis: {
+    type: 'category', inverse: true,
+    data: merchants.value.map((m) => (m.name.length > 10 ? m.name.slice(0, 10) + '…' : m.name)),
+    axisLine: { show: false }, axisTick: { show: false },
+    axisLabel: { ...AXIS_TEXT, fontSize: 12 },
+  },
+  series: [
+    {
+      type: 'bar', barMaxWidth: 15, itemStyle: { borderRadius: [0, 3, 3, 0] },
+      data: merchants.value.map((m) => m.value),
+    },
+  ],
+}))
+function onMerchantClick(p: any) {
+  const m = merchants.value[p.dataIndex]
+  if (m) jumpToMerchant(m.name)
+}
 </script>
 
 <template>
@@ -295,6 +379,8 @@ const merchantOption = computed(() => {
           size="default"
           @change="(v: any) => pickPreset(Number(v))"
         >
+          <el-radio-button :value="1">近 1 月</el-radio-button>
+          <el-radio-button :value="3">近 3 月</el-radio-button>
           <el-radio-button :value="6">近 6 月</el-radio-button>
           <el-radio-button :value="12">近 12 月</el-radio-button>
           <el-radio-button :value="24">近 24 月</el-radio-button>
@@ -407,13 +493,14 @@ const merchantOption = computed(() => {
                 v-for="(n, i) in currentNodes"
                 :key="n.category_id ?? 'none'"
                 class="cat-row"
-                :class="{ clickable: !drillRoot && n.children.length }"
-                @click="drillInto(n)"
+                :class="{ clickable: drillRoot || n.children.length || n.category_id != null }"
+                @click="onCatRowClick(n)"
               >
                 <span class="dot" :style="{ background: barColor(i) }" />
                 <span class="cat-name">
                   {{ n.name }}
                   <span v-if="!drillRoot && n.children.length" class="drill-hint">›</span>
+                  <span v-else-if="n.category_id != null" class="jump-hint">↗</span>
                 </span>
                 <span class="cat-bar-track">
                   <span
@@ -430,24 +517,53 @@ const merchantOption = computed(() => {
       </div>
     </div>
 
+    <!-- 二级分类排行（点击跳流水） -->
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          二级分类排行
+          <span class="pt-sub">
+            {{ catType === 'expense' ? '支出' : '收入' }} · 共 {{ leafRows.length }} 项，点柱查看对应流水
+          </span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div v-if="!leafTop.length" class="empty-tip" style="height: 260px">暂无数据</div>
+        <v-chart
+          v-else
+          class="chart clickable-chart"
+          :style="{ height: Math.max(260, leafTop.length * 26) + 'px' }"
+          :option="leafBarOption"
+          autoresize
+          @click="onLeafClick"
+        />
+      </div>
+    </div>
+
     <!-- Top 商户 -->
     <div class="panel">
       <div class="panel-head">
         <div class="panel-title">
           Top 交易方
-          <span class="pt-sub">{{ catType === 'expense' ? '按支出' : '按收入' }}</span>
+          <span class="pt-sub">{{ catType === 'expense' ? '按支出' : '按收入' }} · 点柱查看对应流水</span>
         </div>
       </div>
       <div class="panel-body">
         <div v-if="!merchants.length" class="empty-tip" style="height: 260px">暂无数据</div>
-        <v-chart v-else class="chart" :option="merchantOption" autoresize />
+        <v-chart
+          v-else
+          class="chart clickable-chart"
+          :option="merchantOption"
+          autoresize
+          @click="onMerchantClick"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.page { max-width: 1180px; margin: 0 auto; }
+.page { width: 100%; }
 .daifu-strip {
   display: flex;
   align-items: center;
@@ -524,6 +640,9 @@ const merchantOption = computed(() => {
   color: var(--fg);
 }
 .drill-hint { color: var(--fg-muted); margin-left: 2px; }
+.jump-hint { color: var(--accent); margin-left: 2px; opacity: 0; transition: opacity 0.12s; }
+.cat-row.clickable:hover .jump-hint { opacity: 1; }
+.clickable-chart { cursor: pointer; }
 .cat-bar-track {
   height: 6px; background: var(--bg-muted);
   border-radius: 4px; overflow: hidden;

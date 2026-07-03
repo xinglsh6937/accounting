@@ -5,8 +5,8 @@ export const PALETTE = [
   '#16a34a', '#db2777', '#0891b2', '#65a30d', '#9333ea',
 ]
 
-export const POS = '#16a34a'
-export const NEG = '#e5484d'
+export const POS = '#3f8f5f'
+export const NEG = '#c05a53'
 export const INK = '#171717'
 export const MUTED = '#8f8f8f'
 export const GRID = '#eaeaea'

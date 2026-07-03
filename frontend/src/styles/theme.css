@@ -15,8 +15,9 @@
   --fg-secondary: #666666;
   --fg-muted: #8f8f8f;
   --accent: #0070f3;
-  --pos: #16a34a;
-  --neg: #e5484d;
+  /* 收支金额配色：低饱和、不刺眼——收入柔和绿，支出柔和红 */
+  --pos: #3f8f5f;
+  --neg: #c05a53;
   --radius: 8px;
   --radius-sm: 6px;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);

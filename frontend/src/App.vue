@@ -288,7 +288,6 @@ async function saveQuick() {
   flex: 1;
   min-width: 0;
   padding: 32px 40px;
-  max-width: 1180px;
 }
 @media (max-width: 720px) {
   .app-shell { flex-direction: column; }

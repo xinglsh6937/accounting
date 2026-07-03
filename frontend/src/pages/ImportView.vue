@@ -814,8 +814,7 @@ async function revert(batch: Batch) {
 
 <style scoped>
 .page {
-  max-width: 1100px;
-  margin: 0 auto;
+  width: 100%;
 }
 .date-filter {
   display: flex;
@@ -924,8 +923,8 @@ async function revert(batch: Batch) {
   font-size: 12px;
   margin-left: 4px;
 }
-.pos { color: #18a058; }
-.neg { color: #d03050; }
+.pos { color: var(--pos); }
+.neg { color: var(--neg); }
 .preview-footer {
   margin-top: 16px;
   display: flex;

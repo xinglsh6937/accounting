@@ -249,7 +249,7 @@ const txnLabel = (t: RecentTx) => t.counter_party || t.product_desc || '—'
             </div>
             <div v-for="a in assetAccounts" :key="a.id" class="acc-row">
               <span class="acc-name">{{ a.name }}</span>
-              <span class="amt" :class="a.balance < 0 ? 'neg' : ''">¥{{ fmt(a.balance) }}</span>
+              <span class="amt" :class="a.balance < 0 ? 'neg' : 'pos'">¥{{ fmt(a.balance) }}</span>
             </div>
             <template v-if="liabilityAccounts.length">
               <div class="acc-group-head border-top">
@@ -326,7 +326,7 @@ const txnLabel = (t: RecentTx) => t.counter_party || t.product_desc || '—'
 </template>
 
 <style scoped>
-.page { max-width: 1180px; margin: 0 auto; }
+.page { width: 100%; }
 .uncat-alert { margin-bottom: 16px; border-radius: var(--radius); }
 .alert-link { color: var(--el-color-warning); cursor: pointer; font-weight: 500; }
 .alert-link:hover { text-decoration: underline; }

@@ -67,6 +67,8 @@ const filters = ref<{
 
 const page = ref(1)
 const pageSize = 50
+// 排序：null=默认(时间倒序) | 'amount_asc' | 'amount_desc'
+const sort = ref<string | null>(null)
 
 // ─── Batch selection ──────────────────────────────────────────────────────────
 const selectedIds = ref<number[]>([])
@@ -169,30 +171,33 @@ const typeLabel: Record<string, string> = {
   transfer: '转账',
   adjustment: '调整',
 }
-const typeTag: Record<string, string> = {
-  expense: 'danger',
-  income: 'success',
-  transfer: 'info',
-  adjustment: 'warning',
-}
+// 类目选择器：一级/二级两层级联（cascader），按收入/支出过滤
+interface CascOption { value: number; label: string; children?: CascOption[] }
 
-// 类目下拉：扁平 "一级 / 二级"
-const categoryOptions = computed(() => {
-  const byId = new Map(categories.value.map((c) => [c.id, c]))
-  return [...categories.value]
-    .sort((a, b) => (a.parent_id ?? a.id) - (b.parent_id ?? b.id))
-    .map((c) => {
-      const parent = c.parent_id ? byId.get(c.parent_id) : null
-      return { id: c.id, label: parent ? `${parent.name} / ${c.name}` : c.name, applies_to: c.applies_to }
+function buildTree(type?: 'expense' | 'income'): CascOption[] {
+  const match = (c: Category) =>
+    !type || c.applies_to === type || c.applies_to === 'both'
+  return categories.value
+    .filter((c) => c.parent_id === null && match(c))
+    .map((root) => {
+      const kids = categories.value
+        .filter((c) => c.parent_id === root.id && match(c))
+        .map((c) => ({ value: c.id, label: c.name }))
+      return {
+        value: root.id,
+        label: root.name,
+        children: kids.length ? kids : undefined,
+      }
     })
-})
-
-const editCatOptions = computed(() => {
-  if (!editForm.value.type || editForm.value.type === 'transfer') return []
-  return categoryOptions.value.filter(
-    (c) => c.applies_to === editForm.value.type || c.applies_to === 'both',
-  )
-})
+}
+const expenseTree = computed(() => buildTree('expense'))
+const incomeTree = computed(() => buildTree('income'))
+const allTree = computed(() => buildTree())
+// checkStrictly：允许选一级或二级；emitPath:false：只回传类目 id；hover 展开更快
+const cascaderProps = { checkStrictly: true, emitPath: false, expandTrigger: 'hover' as const }
+function treeFor(type: string): CascOption[] {
+  return type === 'income' ? incomeTree.value : expenseTree.value
+}
 
 function accountText(row: Txn): string {
   if (row.type === 'transfer') {
@@ -226,6 +231,7 @@ async function loadTxns() {
     if (filters.value.project_id) params.project_id = filters.value.project_id
     if (filters.value.keyword) params.keyword = filters.value.keyword
     if (filters.value.daifu) params.daifu = true
+    if (sort.value) params.sort = sort.value
     if (filters.value.dates) {
       params.start_date = filters.value.dates[0]
       params.end_date = filters.value.dates[1]
@@ -262,6 +268,14 @@ const hasActiveFilter = computed(() =>
 
 function onPageChange(p: number) {
   page.value = p
+  loadTxns()
+}
+
+function onSortChange({ prop, order }: { prop: string; order: string | null }) {
+  if (prop !== 'net_amount') return
+  sort.value =
+    order === 'ascending' ? 'amount_asc' : order === 'descending' ? 'amount_desc' : null
+  page.value = 1
   loadTxns()
 }
 
@@ -320,7 +334,12 @@ async function runReapplyRules() {
 }
 
 onMounted(async () => {
-  if (route.query.daifu) filters.value.daifu = true
+  const q = route.query
+  if (q.daifu) filters.value.daifu = true
+  if (q.type) filters.value.type = String(q.type)
+  if (q.category) filters.value.category_id = Number(q.category)
+  if (q.keyword) filters.value.keyword = String(q.keyword)
+  if (q.start && q.end) filters.value.dates = [String(q.start), String(q.end)]
   await loadMeta()
   await loadTxns()
 })
@@ -349,9 +368,16 @@ onMounted(async () => {
       <el-select v-model="filters.account_id" clearable filterable placeholder="账户" class="f-item" style="width: 160px">
         <el-option v-for="a in accounts" :key="a.id" :label="a.name" :value="a.id" />
       </el-select>
-      <el-select v-model="filters.category_id" clearable filterable placeholder="类目" class="f-item" style="width: 170px">
-        <el-option v-for="opt in categoryOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
-      </el-select>
+      <el-cascader
+        v-model="filters.category_id"
+        :options="allTree"
+        :props="cascaderProps"
+        clearable
+        filterable
+        placeholder="类目"
+        class="f-item"
+        style="width: 180px"
+      />
       <el-select v-model="filters.project_id" clearable placeholder="项目" class="f-item" style="width: 130px">
         <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
       </el-select>
@@ -382,15 +408,15 @@ onMounted(async () => {
     <!-- Batch actions bar -->
     <div v-if="selectedIds.length" class="batch-bar">
       <span class="batch-info">已选 {{ selectedIds.length }} 笔</span>
-      <el-select
+      <el-cascader
         v-model="batchCatId"
+        :options="allTree"
+        :props="cascaderProps"
         clearable
         filterable
         placeholder="批量设置类目（留空=清除）"
-        style="width: 220px"
-      >
-        <el-option v-for="opt in categoryOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
-      </el-select>
+        style="width: 260px"
+      />
       <el-button type="primary" size="small" @click="applyBatchCategory">应用</el-button>
     </div>
 
@@ -402,6 +428,7 @@ onMounted(async () => {
         size="small"
         @selection-change="onSelectionChange"
         @row-dblclick="openEdit"
+        @sort-change="onSortChange"
       >
         <el-table-column type="selection" width="42" />
         <el-table-column label="时间" width="132">
@@ -409,9 +436,7 @@ onMounted(async () => {
         </el-table-column>
         <el-table-column label="类型" width="72">
           <template #default="{ row }">
-            <el-tag :type="typeTag[row.type]" size="small" disable-transitions>
-              {{ typeLabel[row.type] }}
-            </el-tag>
+            <span class="type-badge" :class="row.type">{{ typeLabel[row.type] }}</span>
           </template>
         </el-table-column>
         <el-table-column label="商户" min-width="140">
@@ -453,23 +478,20 @@ onMounted(async () => {
             >{{ row.note || '' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="类目" width="190">
+        <el-table-column label="类目" width="220">
           <template #default="{ row }">
-            <el-select
+            <el-cascader
               v-if="row.type === 'expense' || row.type === 'income'"
               v-model="row.category_id"
+              :options="treeFor(row.type)"
+              :props="cascaderProps"
               size="small"
               filterable
+              clearable
               placeholder="未分类"
+              style="width: 100%"
               @change="changeCategory(row)"
-            >
-              <el-option
-                v-for="opt in categoryOptions"
-                :key="opt.id"
-                :label="opt.label"
-                :value="opt.id"
-              />
-            </el-select>
+            />
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
@@ -482,7 +504,13 @@ onMounted(async () => {
         <el-table-column label="账户" min-width="160">
           <template #default="{ row }">{{ accountText(row) }}</template>
         </el-table-column>
-        <el-table-column label="金额" width="130" align="right">
+        <el-table-column
+          label="金额"
+          width="130"
+          align="right"
+          prop="net_amount"
+          sortable="custom"
+        >
           <template #default="{ row }">
             <span :class="row.type">
               {{ row.type === 'expense' ? '-' : row.type === 'income' ? '+' : '' }}¥{{ fmt(row.net_amount) }}
@@ -535,9 +563,15 @@ onMounted(async () => {
             </el-select>
           </el-form-item>
           <el-form-item label="类目">
-            <el-select v-model="editForm.category_id" clearable filterable style="width: 100%">
-              <el-option v-for="opt in editCatOptions" :key="opt.id" :label="opt.label" :value="opt.id" />
-            </el-select>
+            <el-cascader
+              v-model="editForm.category_id"
+              :options="treeFor(editForm.type)"
+              :props="cascaderProps"
+              clearable
+              filterable
+              placeholder="未分类"
+              style="width: 100%"
+            />
           </el-form-item>
         </template>
         <!-- transfer -->
@@ -578,8 +612,7 @@ onMounted(async () => {
 
 <style scoped>
 .page {
-  max-width: 1400px;
-  margin: 0 auto;
+  width: 100%;
 }
 .filter-bar {
   display: flex;
@@ -615,8 +648,21 @@ onMounted(async () => {
   color: var(--el-color-primary);
   white-space: nowrap;
 }
-.expense { color: var(--el-color-danger); }
-.income  { color: var(--el-color-success); }
+.expense { color: var(--neg); }
+.income  { color: var(--pos); }
+/* 类型徽标：中性、克制，与金额同色系 */
+.type-badge {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  line-height: 1.7;
+}
+.type-badge.expense { background: rgba(192, 90, 83, 0.12); color: var(--neg); }
+.type-badge.income { background: rgba(63, 143, 95, 0.12); color: var(--pos); }
+.type-badge.transfer { background: var(--bg-muted); color: var(--fg-secondary); }
+.type-badge.adjustment { background: var(--el-color-warning-light-9); color: var(--el-color-warning); }
 .transfer, .adjustment { color: var(--el-text-color-secondary); }
 .muted { color: var(--el-text-color-placeholder); }
 .desc {
@@ -646,4 +692,27 @@ onMounted(async () => {
 }
 .note-cell:hover { background: var(--el-fill-color-light); }
 .note-empty { color: var(--el-text-color-placeholder); }
+
+/* 行内类目级联：默认无边框、透明，像可编辑单元格；hover/聚焦才浮现边框与箭头 */
+:deep(.el-table__body .el-cascader .el-input__wrapper) {
+  box-shadow: none;
+  background: transparent;
+  padding: 0 4px;
+  cursor: pointer;
+  transition: box-shadow 0.12s ease, background 0.12s ease;
+}
+:deep(.el-table__body .el-cascader:hover .el-input__wrapper),
+:deep(.el-table__body .el-cascader .el-input__wrapper.is-focus) {
+  box-shadow: 0 0 0 1px var(--border) inset;
+  background: var(--bg);
+}
+:deep(.el-table__body .el-cascader .el-input__suffix) {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+:deep(.el-table__body .el-cascader:hover .el-input__suffix),
+:deep(.el-table__body .el-cascader .el-input__wrapper.is-focus .el-input__suffix) {
+  opacity: 0.55;
+}
+:deep(.el-table__body .el-cascader .el-input__inner) { cursor: pointer; }
 </style>
